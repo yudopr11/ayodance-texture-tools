@@ -27,6 +27,8 @@ using AlphaQuery = unsigned char (__attribute__((thiscall)) *)(void*,int,int,D3D
 static CreateTexture original_create;
 static SaveSurface original_save_surface;
 static AlphaQuery original_alpha;
+static uintptr_t active_create_ret;
+static uintptr_t active_reload_ret;
 static bool trace_textures;
 static volatile LONG upload_sequence;
 static SRWLOCK log_lock = SRWLOCK_INIT;
@@ -253,8 +255,7 @@ static HRESULT WINAPI hooked_create(IDirect3DDevice9* device,const void* data,UI
     DWORD filter,DWORD mip_filter,D3DCOLOR key,ImageInfo* info,PALETTEENTRY* palette,
     IDirect3DTexture9** texture) {
     auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-    bool ordinary_ui = (caller == 0x00ca5aae || caller == 0x00ca5d10 ||
-                        caller == 0x00cbaecc || caller == 0x00cbb1dc);
+    bool ordinary_ui = (caller != 0 && (caller == active_create_ret || caller == active_reload_ret));
     return create_tagged(device,data,size,width,height,mips,usage,format,pool,filter,
         mip_filter,key,info,palette,texture,ordinary_ui,caller);
 }
@@ -378,6 +379,95 @@ static bool trace_requested(const char* module_path) {
     DWORD attributes = GetFileAttributesA(marker);
     return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
 }
+struct ClientLayout {
+    uint32_t e_lfanew;
+    uint32_t size_of_image;
+    uint32_t entry_point;
+    bool needs_archive_cache_patch;
+    bool has_save_surface_hook;
+    uintptr_t alpha_addr;
+    uintptr_t loader_addr;
+    uintptr_t draw_addr;
+    uintptr_t allocate_addr;
+    uintptr_t allocate_body_addr;
+    uintptr_t release_addr;
+    uintptr_t create_call_addr;
+    uintptr_t reload_call_addr;
+    uintptr_t thunk_addr;
+    uintptr_t erase_entry_addr;
+    uintptr_t erase_exit_addr;
+    uintptr_t sized_release_addr;
+    uintptr_t slot_addr;
+    uintptr_t save_thunk_addr;
+    uintptr_t save_slot_addr;
+    uintptr_t cache_count_addr;
+    uint8_t loader[16];
+    uint8_t draw[16];
+    uint8_t alpha[16];
+    uint8_t thunk[6];
+    uint8_t save_thunk[6];
+    uint8_t release[5];
+    uint8_t create_call[5];
+    uint8_t reload_call[5];
+    uint8_t sized_release[14];
+};
+static constexpr ClientLayout client_layouts[] = {
+    {
+        0x158u, 0x03fa3000u, 0x03d8a058u, true, false,
+        0x00ca2940u, 0x00ca2aa0u, 0x005377f0u, 0x00ccb6f0u, 0x00ce48e0u, 0x00cbfb76u,
+        0x00ca5aa9u, 0x00ca5d0bu, 0x00cbfa8au, 0x00430ca0u, 0x00430f24u, 0x00cbfb68u,
+        0x00d44534u, 0u, 0u, 0x03c2a064u,
+        {0x55,0x8b,0xec,0x81,0xec,0x0c,0x01,0,0,0xa1,0xa4,0x10,0xc2,0x03,0x33,0xc5},
+        {0x55,0x8b,0xec,0x81,0xec,0x84,0,0,0,0xa1,0xa4,0x10,0xc2,0x03,0x33,0xc5},
+        {0x55,0x8b,0xec,0x83,0xec,0x2c,0xa1,0xa4,0x10,0xc2,0x03,0x33,0xc5,0x89,0x45,0xfc},
+        {0xff,0x25,0x34,0x45,0xd4,0x00},
+        {0,0,0,0,0,0},
+        {0xe9,0x63,0x00,0x00,0x00},
+        {0xe8,0xdc,0x9f,0x01,0x00},
+        {0xe8,0x7a,0x9d,0x01,0x00},
+        {0x55,0x8b,0xec,0xff,0x75,0x08,0xe8,0x6b,0,0,0,0x59,0x5d,0xc3}
+    },
+    {
+        0x150u, 0x03fd3000u, 0x03da6058u, false, true,
+        0x00cb7b50u, 0x00cb7cb0u, 0x00538040u, 0x00ce0de0u, 0x00cf9fd0u, 0x00cd520cu,
+        0x00cbaec7u, 0x00cbb1d7u, 0x00cd5120u, 0x004312a0u, 0x00431524u, 0x00cd51feu,
+        0x00d5b53cu, 0x00cd50deu, 0x00d5b59cu, 0x03c460ccu,
+        {0x55,0x8b,0xec,0x81,0xec,0x0c,0x01,0,0,0xa1,0x74,0xd0,0xc3,0x03,0x33,0xc5},
+        {0x55,0x8b,0xec,0x81,0xec,0x84,0,0,0,0xa1,0x74,0xd0,0xc3,0x03,0x33,0xc5},
+        {0x55,0x8b,0xec,0x83,0xec,0x2c,0xa1,0x74,0xd0,0xc3,0x03,0x33,0xc5,0x89,0x45,0xfc},
+        {0xff,0x25,0x3c,0xb5,0xd5,0x00},
+        {0xff,0x25,0x9c,0xb5,0xd5,0x00},
+        {0xe9,0x5d,0x00,0x00,0x00},
+        {0xe8,0x54,0xa2,0x01,0x00},
+        {0xe8,0x44,0x9f,0x01,0x00},
+        {0x55,0x8b,0xec,0xff,0x75,0x08,0xe8,0x65,0,0,0,0x59,0x5d,0xc3}
+    },
+    {
+        0x150u, 0x03fb3000u, 0x03d96058u, false, true,
+        0x00ca84b0u, 0x00ca8610u, 0x00537fe0u, 0x00cd1820u, 0x00ceaa10u, 0x00cc5c4cu,
+        0x00cab817u, 0x00cabb27u, 0x00cc5b60u, 0x00431200u, 0x00431484u, 0x00cc5c3eu,
+        0x00d4b538u, 0x00cc5b1eu, 0x00d4b598u, 0x03c360b4u,
+        {0x55,0x8b,0xec,0x81,0xec,0x0c,0x01,0,0,0xa1,0x04,0xd1,0xc2,0x03,0x33,0xc5},
+        {0x55,0x8b,0xec,0x81,0xec,0x84,0,0,0,0xa1,0x04,0xd1,0xc2,0x03,0x33,0xc5},
+        {0x55,0x8b,0xec,0x83,0xec,0x2c,0xa1,0x04,0xd1,0xc2,0x03,0x33,0xc5,0x89,0x45,0xfc},
+        {0xff,0x25,0x38,0xb5,0xd4,0x00},
+        {0xff,0x25,0x98,0xb5,0xd4,0x00},
+        {0xe9,0x5d,0x00,0x00,0x00},
+        {0xe8,0x44,0xa3,0x01,0x00},
+        {0xe8,0x34,0xa0,0x01,0x00},
+        {0x55,0x8b,0xec,0xff,0x75,0x08,0xe8,0x65,0,0,0,0x59,0x5d,0xc3}
+    }
+};
+static const ClientLayout* find_client_layout(uint32_t e_lfanew, uint32_t size_of_image, uint32_t entry_point) {
+    for (const auto& layout : client_layouts) {
+        if (layout.e_lfanew == e_lfanew &&
+            layout.size_of_image == size_of_image &&
+            layout.entry_point == entry_point) {
+            return &layout;
+        }
+    }
+    return nullptr;
+}
 // D3D initialization follows archive setup; no exclusion-and-drain boundary is established.
 static constexpr bool native_patch_startup_verified = false;
 extern "C" __declspec(dllexport) BOOL WINAPI AcvInstallV64() {
@@ -409,71 +499,41 @@ extern "C" __declspec(dllexport) BOOL WINAPI AcvInstallV64() {
             log_message("INACTIVE: PE signature, machine, or optional magic mismatch");
             goto unsupported;
         }
-        if (nt->OptionalHeader.SizeOfImage != 0x03fa3000 && nt->OptionalHeader.SizeOfImage != 0x03fd3000) {
-            log_message("INACTIVE: SizeOfImage mismatch");
+        const ClientLayout* layout = find_client_layout(
+            static_cast<uint32_t>(dos->e_lfanew),
+            nt->OptionalHeader.SizeOfImage,
+            nt->OptionalHeader.AddressOfEntryPoint);
+        if (!layout) {
+            char msg[128];
+            snprintf(msg, sizeof msg, "INACTIVE: unsupported client layout (lfanew=0x%lx image=0x%lx entry=0x%lx)",
+                static_cast<unsigned long>(dos->e_lfanew),
+                static_cast<unsigned long>(nt->OptionalHeader.SizeOfImage),
+                static_cast<unsigned long>(nt->OptionalHeader.AddressOfEntryPoint));
+            log_message(msg);
             goto unsupported;
         }
-        if (nt->OptionalHeader.AddressOfEntryPoint != 0x03d8a058 && nt->OptionalHeader.AddressOfEntryPoint != 0x03da6058) {
-            log_message("INACTIVE: AddressOfEntryPoint mismatch");
-            goto unsupported;
-        }
-        bool is_new_build = (nt->OptionalHeader.SizeOfImage == 0x03fd3000);
 
-        void* alpha_addr = reinterpret_cast<void*>(is_new_build ? 0x00cb7b50 : 0x00ca2940);
-        void* loader_addr = reinterpret_cast<void*>(is_new_build ? 0x00cb7cb0 : 0x00ca2aa0);
-        void* draw_addr = reinterpret_cast<void*>(is_new_build ? 0x00538040 : 0x005377f0);
-        void* allocate_addr = reinterpret_cast<void*>(is_new_build ? 0x00ce0de0 : 0x00ccb6f0);
-        void* allocate_body_addr = reinterpret_cast<void*>(is_new_build ? 0x00cf9fd0 : 0x00ce48e0);
-        void* release_addr = reinterpret_cast<void*>(is_new_build ? 0x00cd520c : 0x00cbfb76);
-        void* create_call_addr = reinterpret_cast<void*>(is_new_build ? 0x00cbaec7 : 0x00ca5aa9);
-        void* reload_call_addr = reinterpret_cast<void*>(is_new_build ? 0x00cbb1d7 : 0x00ca5d0b);
-        void* thunk_addr = reinterpret_cast<void*>(is_new_build ? 0x00cd5120 : 0x00cbfa8a);
-        void* erase_entry_addr = reinterpret_cast<void*>(is_new_build ? 0x004312a0 : 0x00430ca0);
-        void* erase_exit_addr = reinterpret_cast<void*>(is_new_build ? 0x00431524 : 0x00430f24);
-        void* sized_release_addr = reinterpret_cast<void*>(is_new_build ? 0x00cd51fe : 0x00cbfb68);
-        auto* slot = reinterpret_cast<CreateTexture*>(is_new_build ? 0x00d5b53c : 0x00d44534);
-        void* save_thunk_addr = reinterpret_cast<void*>(0x00cd50de);
-        auto* save_slot = reinterpret_cast<SaveSurface*>(0x00d5b59c);
-        const uint32_t* cache_count_ptr = reinterpret_cast<const uint32_t*>(is_new_build ? 0x03c460cc : 0x03c2a064);
-
-        const uint8_t loader_old[] = {0x55,0x8b,0xec,0x81,0xec,0x0c,0x01,0,0,0xa1,0xa4,0x10,0xc2,0x03,0x33,0xc5};
-        const uint8_t loader_new[] = {0x55,0x8b,0xec,0x81,0xec,0x0c,0x01,0,0,0xa1,0x74,0xd0,0xc3,0x03,0x33,0xc5};
-        const uint8_t* loader = is_new_build ? loader_new : loader_old;
-
-        const uint8_t draw_old[] = {0x55,0x8b,0xec,0x81,0xec,0x84,0,0,0,0xa1,0xa4,0x10,0xc2,0x03,0x33,0xc5};
-        const uint8_t draw_new[] = {0x55,0x8b,0xec,0x81,0xec,0x84,0,0,0,0xa1,0x74,0xd0,0xc3,0x03,0x33,0xc5};
-        const uint8_t* draw = is_new_build ? draw_new : draw_old;
-
-        const uint8_t alpha_old[] = {0x55,0x8b,0xec,0x83,0xec,0x2c,0xa1,0xa4,0x10,0xc2,0x03,0x33,0xc5,0x89,0x45,0xfc};
-        const uint8_t alpha_new[] = {0x55,0x8b,0xec,0x83,0xec,0x2c,0xa1,0x74,0xd0,0xc3,0x03,0x33,0xc5,0x89,0x45,0xfc};
-        const uint8_t* alpha = is_new_build ? alpha_new : alpha_old;
-
-        const uint8_t thunk_old[] = {0xff,0x25,0x34,0x45,0xd4,0x00};
-        const uint8_t thunk_new[] = {0xff,0x25,0x3c,0xb5,0xd5,0x00};
-        const uint8_t* thunk = is_new_build ? thunk_new : thunk_old;
-        const uint8_t save_thunk[] = {0xff,0x25,0x9c,0xb5,0xd5,0x00};
-
-        const uint8_t release_old[] = {0xe9,0x63,0x00,0x00,0x00};
-        const uint8_t release_new[] = {0xe9,0x5d,0x00,0x00,0x00};
-        const uint8_t* release = is_new_build ? release_new : release_old;
+        void* alpha_addr = reinterpret_cast<void*>(layout->alpha_addr);
+        void* loader_addr = reinterpret_cast<void*>(layout->loader_addr);
+        void* draw_addr = reinterpret_cast<void*>(layout->draw_addr);
+        void* allocate_addr = reinterpret_cast<void*>(layout->allocate_addr);
+        void* allocate_body_addr = reinterpret_cast<void*>(layout->allocate_body_addr);
+        void* release_addr = reinterpret_cast<void*>(layout->release_addr);
+        void* create_call_addr = reinterpret_cast<void*>(layout->create_call_addr);
+        void* reload_call_addr = reinterpret_cast<void*>(layout->reload_call_addr);
+        void* thunk_addr = reinterpret_cast<void*>(layout->thunk_addr);
+        void* erase_entry_addr = reinterpret_cast<void*>(layout->erase_entry_addr);
+        void* erase_exit_addr = reinterpret_cast<void*>(layout->erase_exit_addr);
+        void* sized_release_addr = reinterpret_cast<void*>(layout->sized_release_addr);
+        auto* slot = reinterpret_cast<CreateTexture*>(layout->slot_addr);
+        void* save_thunk_addr = reinterpret_cast<void*>(layout->save_thunk_addr);
+        auto* save_slot = reinterpret_cast<SaveSurface*>(layout->save_slot_addr);
+        const uint32_t* cache_count_ptr = reinterpret_cast<const uint32_t*>(layout->cache_count_addr);
 
         const uint8_t allocate[] = {0x8b,0xff,0x55,0x8b,0xec,0x5d,0xe9,0xe5,0x91,0x01,0x00};
         const uint8_t allocate_body[] = {0x8b,0xff,0x55,0x8b,0xec,0x56,0x8b,0x75,0x08,0x83,0xfe,0xe0,0x77,0x33,0x33,0xc0};
-
-        const uint8_t create_call_old[] = {0xe8,0xdc,0x9f,0x01,0x00};
-        const uint8_t create_call_new[] = {0xe8,0x54,0xa2,0x01,0x00};
-        const uint8_t* create_call = is_new_build ? create_call_new : create_call_old;
-
-        const uint8_t reload_call_old[] = {0xe8,0x7a,0x9d,0x01,0x00};
-        const uint8_t reload_call_new[] = {0xe8,0x44,0x9f,0x01,0x00};
-        const uint8_t* reload_call = is_new_build ? reload_call_new : reload_call_old;
-
         const uint8_t erase_entry[] = {0x55,0x8b,0xec,0x83,0xec,0x08,0x8b,0x45,0x08,0x53,0x56,0x8b,0xd9,0x89,0x45,0xfc};
         const uint8_t erase_exit[] = {0x5e,0x5b,0x8b,0xe5,0x5d,0xc2,0x04,0x00};
-
-        const uint8_t sized_release_old[] = {0x55,0x8b,0xec,0xff,0x75,0x08,0xe8,0x6b,0,0,0,0x59,0x5d,0xc3};
-        const uint8_t sized_release_new[] = {0x55,0x8b,0xec,0xff,0x75,0x08,0xe8,0x65,0,0,0,0x59,0x5d,0xc3};
-        const uint8_t* sized_release = is_new_build ? sized_release_new : sized_release_old;
 
         auto* cache_patch = reinterpret_cast<void*>(acv::archive_cache_patch_address);
         // The scoped experiment excludes execution during publication; existing nodes retain their ABI.
@@ -482,7 +542,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI AcvInstallV64() {
             log_message("INACTIVE: cache_count != 0");
             goto unsupported;
         }
-        if (!is_new_build) {
+        if (layout->needs_archive_cache_patch) {
             if (memcmp(cache_patch, acv::archive_cache_before, sizeof acv::archive_cache_before)) {
                 log_bytes_mismatch("archive_cache_patch (site)", cache_patch, acv::archive_cache_before, sizeof acv::archive_cache_before);
                 goto unsupported;
@@ -496,8 +556,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI AcvInstallV64() {
             log_bytes_mismatch("archive_erase_exit", erase_exit_addr, erase_exit, sizeof erase_exit);
             goto unsupported;
         }
-        if (memcmp(sized_release_addr, sized_release, sizeof sized_release_old)) {
-            log_bytes_mismatch("archive_sized_release", sized_release_addr, sized_release, sizeof sized_release_old);
+        if (memcmp(sized_release_addr, layout->sized_release, sizeof layout->sized_release)) {
+            log_bytes_mismatch("archive_sized_release", sized_release_addr, layout->sized_release, sizeof layout->sized_release);
             goto unsupported;
         }
         if (memcmp(allocate_addr, allocate, sizeof allocate)) {
@@ -508,36 +568,36 @@ extern "C" __declspec(dllexport) BOOL WINAPI AcvInstallV64() {
             log_bytes_mismatch("allocate_body", allocate_body_addr, allocate_body, sizeof allocate_body);
             goto unsupported;
         }
-        if (memcmp(create_call_addr, create_call, 5)) {
-            log_bytes_mismatch("create_call", create_call_addr, create_call, 5);
+        if (memcmp(create_call_addr, layout->create_call, sizeof layout->create_call)) {
+            log_bytes_mismatch("create_call", create_call_addr, layout->create_call, sizeof layout->create_call);
             goto unsupported;
         }
-        if (memcmp(reload_call_addr, reload_call, 5)) {
-            log_bytes_mismatch("reload_call", reload_call_addr, reload_call, 5);
+        if (memcmp(reload_call_addr, layout->reload_call, sizeof layout->reload_call)) {
+            log_bytes_mismatch("reload_call", reload_call_addr, layout->reload_call, sizeof layout->reload_call);
             goto unsupported;
         }
-        if (memcmp(release_addr, release, 5)) {
-            log_bytes_mismatch("release", release_addr, release, 5);
+        if (memcmp(release_addr, layout->release, sizeof layout->release)) {
+            log_bytes_mismatch("release", release_addr, layout->release, sizeof layout->release);
             goto unsupported;
         }
-        if (memcmp(loader_addr, loader, 16)) {
-            log_bytes_mismatch("loader", loader_addr, loader, 16);
+        if (memcmp(loader_addr, layout->loader, sizeof layout->loader)) {
+            log_bytes_mismatch("loader", loader_addr, layout->loader, sizeof layout->loader);
             goto unsupported;
         }
-        if (memcmp(draw_addr, draw, 16)) {
-            log_bytes_mismatch("draw", draw_addr, draw, 16);
+        if (memcmp(draw_addr, layout->draw, sizeof layout->draw)) {
+            log_bytes_mismatch("draw", draw_addr, layout->draw, sizeof layout->draw);
             goto unsupported;
         }
-        if (memcmp(alpha_addr, alpha, 16)) {
-            log_bytes_mismatch("alpha", alpha_addr, alpha, 16);
+        if (memcmp(alpha_addr, layout->alpha, sizeof layout->alpha)) {
+            log_bytes_mismatch("alpha", alpha_addr, layout->alpha, sizeof layout->alpha);
             goto unsupported;
         }
-        if (memcmp(thunk_addr, thunk, 6)) {
-            log_bytes_mismatch("thunk", thunk_addr, thunk, 6);
+        if (memcmp(thunk_addr, layout->thunk, sizeof layout->thunk)) {
+            log_bytes_mismatch("thunk", thunk_addr, layout->thunk, sizeof layout->thunk);
             goto unsupported;
         }
-        if (is_new_build && memcmp(save_thunk_addr, save_thunk, sizeof save_thunk)) {
-            log_bytes_mismatch("save_thunk", save_thunk_addr, save_thunk, sizeof save_thunk);
+        if (layout->has_save_surface_hook && memcmp(save_thunk_addr, layout->save_thunk, sizeof layout->save_thunk)) {
+            log_bytes_mismatch("save_thunk", save_thunk_addr, layout->save_thunk, sizeof layout->save_thunk);
             goto unsupported;
         }
         auto* map_slot = reinterpret_cast<ArchiveMap*>(0x00d4414c);
@@ -570,7 +630,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI AcvInstallV64() {
             log_message("INACTIVE: d3dx9_43 or CreateTexture slot mismatch");
             goto unsupported;
         }
-        if (is_new_build) {
+        if (layout->has_save_surface_hook) {
             original_save_surface = d3dx ? reinterpret_cast<SaveSurface>(GetProcAddress(d3dx,"D3DXSaveSurfaceToFileA")) : nullptr;
             if (!original_save_surface || *save_slot != original_save_surface) {
                 log_message("INACTIVE: d3dx9_43 or SaveSurface slot mismatch");
@@ -582,7 +642,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI AcvInstallV64() {
             reinterpret_cast<LPCSTR>(&AcvInstallV64),&pinned)) goto unsupported;
         auto* trampoline = static_cast<uint8_t*>(VirtualAlloc(nullptr,11,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
         if (!trampoline) goto unsupported;
-        memcpy(trampoline,alpha,6);
+        memcpy(trampoline,layout->alpha,6);
         trampoline[6] = 0xe9;
         uint32_t back = (reinterpret_cast<uintptr_t>(alpha_addr) + 6) - (reinterpret_cast<uintptr_t>(trampoline)+11);
         memcpy(trampoline+7,&back,4);
@@ -594,6 +654,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI AcvInstallV64() {
             VirtualFree(trampoline,0,MEM_RELEASE); goto unsupported;
         }
         original_alpha = reinterpret_cast<AlphaQuery>(trampoline);
+        active_create_ret = layout->create_call_addr + 5;
+        active_reload_ret = layout->reload_call_addr + 5;
         client_allocate = reinterpret_cast<ClientAllocate>(allocate_addr);
         client_release = reinterpret_cast<ClientRelease>(release_addr);
         uint8_t jump[6] = {0xe9,0,0,0,0,0x90};
@@ -610,7 +672,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI AcvInstallV64() {
         uint32_t scratch_target = uintptr_t(&hooked_archive_scratch)-0x005ab70a;
         memcpy(scratch_after+1,&scratch_target,4);
         [[maybe_unused]] const MemoryChange changes[] = {
-            {alpha_addr,alpha,jump,6},
+            {alpha_addr,layout->alpha,jump,6},
             {slot,&original_create,&create_replacement,sizeof create_replacement},
             {cache_patch,acv::archive_cache_before,acv::archive_cache_after,sizeof acv::archive_cache_before},
             {read_slot,&original_archive_read,&read_replacement,sizeof read_replacement},
@@ -618,40 +680,38 @@ extern "C" __declspec(dllexport) BOOL WINAPI AcvInstallV64() {
             {unmap_slot,&original_archive_unmap,&unmap_replacement,sizeof unmap_replacement},
             {reinterpret_cast<void*>(0x005ab705),scratch_before,scratch_after,sizeof scratch_after}};
 #ifdef ACV_SCOPED_CACHE_TEST
-        acv::PatchBytes scoped[3] = {
-            {alpha_addr,alpha,jump,6,0},
+        acv::PatchBytes scoped[4] = {
+            {alpha_addr,layout->alpha,jump,6,0},
             {slot,&original_create,&create_replacement,sizeof create_replacement,0}};
         size_t scoped_count = 2;
-        if (!is_new_build) {
-            scoped[2] = {cache_patch,acv::archive_cache_before,acv::archive_cache_after,sizeof acv::archive_cache_before,0};
-            scoped_count = 3;
-        } else {
-            scoped[2] = {save_slot,&original_save_surface,&save_replacement,sizeof save_replacement,0};
-            scoped_count = 3;
+        if (layout->needs_archive_cache_patch) {
+            scoped[scoped_count++] = {cache_patch,acv::archive_cache_before,acv::archive_cache_after,sizeof acv::archive_cache_before,0};
         }
-        const acv::CodeRange patch_ranges_old[] = {
-            {0x005ab1ab,0x005ab1ab+sizeof acv::archive_cache_before},
-            {reinterpret_cast<uintptr_t>(alpha_addr),reinterpret_cast<uintptr_t>(alpha_addr)+6}};
-        const acv::CodeRange patch_ranges_new[] = {
-            {reinterpret_cast<uintptr_t>(alpha_addr),reinterpret_cast<uintptr_t>(alpha_addr)+6}};
-        const acv::CodeRange* patch_ranges = is_new_build ? patch_ranges_new : patch_ranges_old;
-        size_t patch_range_count = is_new_build ? 1 : 2;
+        if (layout->has_save_surface_hook) {
+            scoped[scoped_count++] = {save_slot,&original_save_surface,&save_replacement,sizeof save_replacement,0};
+        }
+        acv::CodeRange patch_ranges[2]{};
+        size_t patch_range_count = 0;
+        if (layout->needs_archive_cache_patch) {
+            patch_ranges[patch_range_count++] = {acv::archive_cache_patch_address,acv::archive_cache_patch_address+sizeof acv::archive_cache_before};
+        }
+        patch_ranges[patch_range_count++] = {reinterpret_cast<uintptr_t>(alpha_addr),reinterpret_cast<uintptr_t>(alpha_addr)+6};
 
         acv::PatchCheck dependencies[13] = {
             {allocate_addr,allocate,sizeof allocate},
             {allocate_body_addr,allocate_body,sizeof allocate_body},
-            {release_addr,release,5},
-            {create_call_addr,create_call,5},
-            {reload_call_addr,reload_call,5},
-            {loader_addr,loader,16},
-            {draw_addr,draw,16},
-            {alpha_addr,alpha,16},
-            {thunk_addr,thunk,6},
+            {release_addr,layout->release,sizeof layout->release},
+            {create_call_addr,layout->create_call,sizeof layout->create_call},
+            {reload_call_addr,layout->reload_call,sizeof layout->reload_call},
+            {loader_addr,layout->loader,sizeof layout->loader},
+            {draw_addr,layout->draw,sizeof layout->draw},
+            {alpha_addr,layout->alpha,sizeof layout->alpha},
+            {thunk_addr,layout->thunk,sizeof layout->thunk},
             {erase_entry_addr,erase_entry,sizeof erase_entry},
             {erase_exit_addr,erase_exit,sizeof erase_exit},
-            {sized_release_addr,sized_release,sizeof sized_release_old}};
+            {sized_release_addr,layout->sized_release,sizeof layout->sized_release}};
         size_t dependency_count = 12;
-        if (is_new_build) dependencies[dependency_count++] = {save_thunk_addr,save_thunk,sizeof save_thunk};
+        if (layout->has_save_surface_hook) dependencies[dependency_count++] = {save_thunk_addr,layout->save_thunk,sizeof layout->save_thunk};
         uintptr_t caller_stack = uintptr_t(__builtin_frame_address(0))+sizeof(void*);
         LONG written = install_scoped_at_boundary(self_module,install_state,scoped,scoped_count,
             dependencies,dependency_count,caller_stack,

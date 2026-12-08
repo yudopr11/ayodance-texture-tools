@@ -279,10 +279,33 @@ static void test_loveparty_capture_tagging() {
     original_save_surface = nullptr;
     assert(DeleteFileA(poto_path) && DeleteFileA(other_path) && DeleteFileA(log_path) && RemoveDirectoryA(work_dir));
 }
+static void test_client_layout_selection() {
+    const ClientLayout* b1 = find_client_layout(0x158u, 0x03fa3000u, 0x03d8a058u);
+    assert(b1 && b1->needs_archive_cache_patch && !b1->has_save_surface_hook);
+    assert(b1->create_call_addr + 5 == 0x00ca5aaeu && b1->reload_call_addr + 5 == 0x00ca5d10u);
+
+    const ClientLayout* b2 = find_client_layout(0x150u, 0x03fd3000u, 0x03da6058u);
+    assert(b2 && !b2->needs_archive_cache_patch && b2->has_save_surface_hook);
+    assert(b2->slot_addr == 0x00d5b53cu && b2->save_slot_addr == 0x00d5b59cu);
+    assert(b2->create_call_addr + 5 == 0x00cbaeccu && b2->reload_call_addr + 5 == 0x00cbb1dcu);
+
+    const ClientLayout* b3 = find_client_layout(0x150u, 0x03fb3000u, 0x03d96058u);
+    assert(b3 && !b3->needs_archive_cache_patch && b3->has_save_surface_hook);
+    assert(b3->slot_addr == 0x00d4b538u && b3->save_slot_addr == 0x00d4b598u);
+    assert(b3->alpha_addr == 0x00ca84b0u && b3->cache_count_addr == 0x03c360b4u);
+    assert(b3->create_call_addr + 5 == 0x00cab81cu && b3->reload_call_addr + 5 == 0x00cabb2cu);
+
+    // Reject cross-build header mixes and unrecognized builds.
+    assert(!find_client_layout(0x158u, 0x03fb3000u, 0x03d96058u));
+    assert(!find_client_layout(0x150u, 0x03fb3000u, 0x03da6058u));
+    assert(!find_client_layout(0x150u, 0x03fd3000u, 0x03d96058u));
+    assert(!find_client_layout(0x150u, 0x03fc3000u, 0x03d96058u));
+}
 int main() {
     // Refuse before touching any fixed client address, even through the public installer export.
     assert(!AcvInstallV64() && install_state == -1);
     assert(!AcvInstallV64() && !original_create && !original_save_surface && !original_alpha && !client_allocate && !client_release);
+    test_client_layout_selection();
     test_install_guards_and_rollback();
     test_archive_transaction_and_thunks();
     device_table[2] = reinterpret_cast<void*>(&release_device);

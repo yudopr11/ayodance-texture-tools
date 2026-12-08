@@ -98,7 +98,7 @@ This x86 `d3d9.dll` shim forwards Direct3D to Windows and, for the specifically 
 - for version-2 P8/depth-one volume tags only, prepares a validated temporary upload:
   expands P8 palette indices to BGRA8, or clears depth-one volume header fields without
   changing DXT blocks. The archive payload itself is not modified by the shim;
-- on the `0x03fd3000` client build in the scoped bundle, hooks `D3DXSaveSurfaceToFileA`
+- on the `0x03fd3000` and `0x03fb3000` client builds in the scoped bundle, hooks `D3DXSaveSurfaceToFileA`
   for `LoveParty_Poto_<digits>.dds` captures above 768 px height (width ≥ 1024) and writes
   the same version-1 `ACVUI2X` logical-dimension tag (undoing the client's uniform
   `height / 768` capture scale on both axes) into the saved DDS reserved header, preventing
