@@ -30,7 +30,8 @@ That folder also contains `TESTING.md` and `manifest.json` with SHA-256 hashes.
 Do not use `build/d3d9.dll` (inactive), or anything in `build/boundary-test/`
 (a synthetic CPU-test host, not a renderer).
 
-The build runs seven standalone CPU test executables, including real Windows
+The build runs eight standalone CPU test executables, including borderless/DirectInput
+helpers and real Windows
 loader/thread-exclusion tests and injected publication/rollback failures. The
 native cache instruction replay is separate research and requires a matching,
 trusted recovered client image that is not supplied in this repository. See the

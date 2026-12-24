@@ -139,7 +139,10 @@ full compatibility; follow the bundle's stop/rollback rules on failure.
 [minimal logging](renderer_patch/README.md#minimal-logging-default), clear
 `ACV_RENDER_TRACE` and move `renderer-trace.enabled` out of the game folder before
 the next launch. Verbose tracing is optional; disabling it does not disable either
-DLL or its patches. There is no supported fully-off logging switch.
+DLL or its patches. There is no supported fully-off logging switch. For optional
+[borderless fullscreen](renderer_patch/README.md#opt-in-borderless-fullscreen)
+(including Windows key support), create `borderless.enabled` beside `d3d9.dll`
+or set `ACV_BORDERLESS=1`.
 
 ## More information
 

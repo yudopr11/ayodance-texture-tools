@@ -1,4 +1,4 @@
-#include "archive_phase_seh.h"
+#include "../include/archive_phase_seh.h"
 
 __declspec(dllimport) void __stdcall RaiseException(unsigned long, unsigned long,
                                                   unsigned long, const unsigned long*);

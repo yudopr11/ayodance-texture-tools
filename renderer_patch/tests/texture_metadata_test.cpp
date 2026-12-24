@@ -1,4 +1,4 @@
-#include "texture_metadata.hpp"
+#include "../include/texture_metadata.hpp"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif

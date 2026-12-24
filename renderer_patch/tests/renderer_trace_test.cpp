@@ -1,5 +1,5 @@
 // CPU-only diagnostics checks: no D3D device, installed DLL or game process.
-#include "d3d9_proxy.cpp"
+#include "../src/d3d9_proxy.cpp"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif

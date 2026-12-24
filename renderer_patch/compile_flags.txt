@@ -3,6 +3,8 @@
 -std=c++17
 -D__MSVCRT_VERSION__=0xE00
 -D_WIN32_WINNT=0x0a00
+-Iinclude
+-Isrc
 -isystem
 ../tools/zig-python/ziglang/lib/libc/include/any-windows-any
 -isystem
