@@ -20,12 +20,13 @@ models and third-party executables are **not included**.
 
 ## 1. Set up
 
-Examples use **Windows PowerShell**, Python **3.11 or 3.12**, and
+Examples use **Windows PowerShell**, Python **3.14** (the newest version with
+prebuilt Windows `onnxruntime-directml` wheels), and
 [uv](https://docs.astral.sh/uv/getting-started/installation/).
 Download or clone this repository, then run from its root:
 
 ```powershell
-uv venv --python 3.12
+uv venv --python 3.14
 uv pip install --python .venv/Scripts/python.exe -r requirements-acv.txt
 ```
 
