@@ -2,13 +2,14 @@
 #include <windows.h>
 #include <d3d9.h>
 #include <stdio.h>
-#include "texture_metadata.hpp"
-#include "trace_crc.hpp"
-#include "archive_cache_patch.hpp"
-#include "archive_io_hooks.hpp"
-#include "archive_io_guards.hpp"
+#include "../include/texture_metadata.hpp"
+#include "../include/trace_crc.hpp"
+#include "../include/borderless_window.hpp"
+#include "../include/archive_cache_patch.hpp"
+#include "../include/archive_io_hooks.hpp"
+#include "../include/archive_io_guards.hpp"
 #ifdef ACV_SCOPED_CACHE_TEST
-#include "patch_boundary_host.hpp"
+#include "../include/patch_boundary_host.hpp"
 static constexpr bool scoped_cache_test = true;
 #else
 static constexpr bool scoped_cache_test = false;
@@ -29,7 +30,21 @@ static SaveSurface original_save_surface;
 static AlphaQuery original_alpha;
 static uintptr_t active_create_ret;
 static uintptr_t active_reload_ret;
+static uintptr_t active_iat_hint;
 static bool trace_textures;
+static bool borderless_enabled;
+static HWND borderless_focus_window;
+using D3D9CreateDevice = HRESULT (WINAPI*)(IDirect3D9*,UINT,D3DDEVTYPE,HWND,DWORD,D3DPRESENT_PARAMETERS*,IDirect3DDevice9**);
+using D3D9DeviceReset = HRESULT (WINAPI*)(IDirect3DDevice9*,D3DPRESENT_PARAMETERS*);
+using DI8CreateFn = HRESULT (WINAPI*)(HINSTANCE,DWORD,REFIID,LPVOID*,LPUNKNOWN);
+using DI8CreateDeviceFn = HRESULT (WINAPI*)(void*,REFGUID,void**,LPUNKNOWN);
+using DI8SetCoopFn = HRESULT (WINAPI*)(void*,HWND,DWORD);
+static D3D9CreateDevice original_create_device;
+static D3D9DeviceReset original_device_reset;
+static DI8CreateFn original_di8_create;
+static DI8CreateDeviceFn original_di8_create_device;
+static DI8SetCoopFn original_di8_set_coop;
+static bool di8_iat_hooked;
 static volatile LONG upload_sequence;
 static SRWLOCK log_lock = SRWLOCK_INIT;
 
@@ -656,6 +671,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI AcvInstallV64() {
         original_alpha = reinterpret_cast<AlphaQuery>(trampoline);
         active_create_ret = layout->create_call_addr + 5;
         active_reload_ret = layout->reload_call_addr + 5;
+        active_iat_hint = layout->slot_addr;
         client_allocate = reinterpret_cast<ClientAllocate>(allocate_addr);
         client_release = reinterpret_cast<ClientRelease>(release_addr);
         uint8_t jump[6] = {0xe9,0,0,0,0,0x90};
@@ -740,6 +756,138 @@ unsupported:
     log_message("INACTIVE: recovered v64 signatures/imports not present; no renderer fix enabled");
     return FALSE;
 }
+static void log_borderless_applied(const char* stage, HWND hwnd, const RECT& rect, bool ok) {
+    char msg[256];
+    snprintf(msg, sizeof msg,
+        "BORDERLESS_%s: stage=%s hwnd=%p rect=%ld,%ld,%ldx%ld",
+        ok ? "APPLIED" : "FAILED", stage, static_cast<void*>(hwnd),
+        rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+    log_message(msg);
+}
+static HRESULT WINAPI hooked_device_reset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* pp) {
+    D3DPRESENT_PARAMETERS modified{};
+    D3DPRESENT_PARAMETERS* effective = pp;
+    if (borderless_enabled && pp) {
+        modified = *pp;
+        acv::configure_borderless_pp(&modified);
+        effective = &modified;
+    }
+    HRESULT result = original_device_reset(device, effective);
+    if (borderless_enabled && SUCCEEDED(result)) {
+        HWND target = acv::resolve_target_window(effective, borderless_focus_window);
+        RECT rect{};
+        bool ok = acv::apply_borderless_to_monitor(target, &rect);
+        log_borderless_applied("Reset", target, rect, ok);
+    }
+    return result;
+}
+static HRESULT WINAPI hooked_create_device(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE device_type,
+    HWND focus_window, DWORD behavior_flags, D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out_device) {
+    D3DPRESENT_PARAMETERS modified{};
+    D3DPRESENT_PARAMETERS* effective = pp;
+    if (borderless_enabled && pp) {
+        modified = *pp;
+        acv::configure_borderless_pp(&modified);
+        effective = &modified;
+        borderless_focus_window = focus_window;
+    }
+    HRESULT result = original_create_device(d3d, adapter, device_type, focus_window, behavior_flags, effective, out_device);
+    if (borderless_enabled && SUCCEEDED(result) && out_device && *out_device) {
+        void* saved_reset = reinterpret_cast<void*>(original_device_reset);
+        if (acv::install_vtable_hook(*out_device, acv::d3d9_device_reset_slot,
+                reinterpret_cast<void*>(&hooked_device_reset), &saved_reset)) {
+            original_device_reset = reinterpret_cast<D3D9DeviceReset>(saved_reset);
+        } else {
+            log_message("BORDERLESS_WARN: could not hook IDirect3DDevice9::Reset");
+        }
+        HWND target = acv::resolve_target_window(effective, focus_window);
+        RECT rect{};
+        bool ok = acv::apply_borderless_to_monitor(target, &rect);
+        log_borderless_applied("CreateDevice", target, rect, ok);
+    }
+    return result;
+}
+static HRESULT WINAPI hooked_di8_set_coop(void* device, HWND hwnd, DWORD flags) {
+    DWORD updated = acv::strip_nowinkey(flags);
+    if (updated != flags) {
+        char msg[128];
+        snprintf(msg, sizeof msg, "DINPUT_NOWINKEY: stripped flags 0x%02lx -> 0x%02lx hwnd=%p",
+                 static_cast<unsigned long>(flags), static_cast<unsigned long>(updated),
+                 static_cast<void*>(hwnd));
+        log_message(msg);
+    }
+    return original_di8_set_coop(device, hwnd, updated);
+}
+static HRESULT WINAPI hooked_di8_create_device(void* di8, REFGUID guid, void** out_device, LPUNKNOWN outer) {
+    HRESULT result = original_di8_create_device(di8, guid, out_device, outer);
+    if (SUCCEEDED(result) && out_device && *out_device) {
+        void* saved = reinterpret_cast<void*>(original_di8_set_coop);
+        if (acv::install_vtable_hook(*out_device, acv::dinput8_device_set_coop_slot,
+                reinterpret_cast<void*>(&hooked_di8_set_coop), &saved)) {
+            original_di8_set_coop = reinterpret_cast<DI8SetCoopFn>(saved);
+        }
+    }
+    return result;
+}
+static HRESULT WINAPI hooked_di8_create(HINSTANCE hinst, DWORD version, REFIID riidltf,
+                                        LPVOID* ppv_out, LPUNKNOWN punk_outer) {
+    HRESULT result = original_di8_create(hinst, version, riidltf, ppv_out, punk_outer);
+    if (SUCCEEDED(result) && ppv_out && *ppv_out) {
+        void* saved = reinterpret_cast<void*>(original_di8_create_device);
+        if (acv::install_vtable_hook(*ppv_out, acv::dinput8_create_device_slot,
+                reinterpret_cast<void*>(&hooked_di8_create_device), &saved)) {
+            original_di8_create_device = reinterpret_cast<DI8CreateDeviceFn>(saved);
+            log_message("DINPUT_NOWINKEY: enabled (CreateDevice/SetCooperativeLevel hook installed)");
+        }
+    }
+    return result;
+}
+static void maybe_enable_dinput_nowinkey() {
+    if (di8_iat_hooked) return;
+    HMODULE di8 = GetModuleHandleA("dinput8.dll");
+    if (!di8) return;
+    FARPROC proc = GetProcAddress(di8, "DirectInput8Create");
+    if (!proc) return;
+    void* target = reinterpret_cast<void*>(proc);
+    void** slot = nullptr;
+    if (active_iat_hint) {
+        slot = acv::find_pointer_slot_near(active_iat_hint, 0x4000u, target);
+    }
+    if (!slot) {
+        slot = acv::find_iat_slot_by_proc(GetModuleHandleW(nullptr), "dinput8.dll", target);
+    }
+    if (!slot) {
+        log_message("DINPUT_NOWINKEY_SKIP: DirectInput8Create IAT slot not found");
+        return;
+    }
+    void* saved = reinterpret_cast<void*>(original_di8_create);
+    if (acv::replace_pointer_slot(slot, reinterpret_cast<void*>(&hooked_di8_create), &saved)) {
+        original_di8_create = reinterpret_cast<DI8CreateFn>(saved);
+        di8_iat_hooked = true;
+        char msg[128];
+        snprintf(msg, sizeof msg, "DINPUT_NOWINKEY: IAT hooked slot=%p", static_cast<void*>(slot));
+        log_message(msg);
+    } else {
+        log_message("DINPUT_NOWINKEY_FAILED: could not patch DirectInput8Create IAT slot");
+    }
+}
+static void maybe_enable_borderless(IDirect3D9* d3d) {
+    if (!d3d) return;
+    char module_path[MAX_PATH]{};
+    DWORD module_size = GetModuleFileNameA(self_module, module_path, MAX_PATH);
+    if (!acv::borderless_requested(module_size && module_size < MAX_PATH ? module_path : nullptr)) return;
+    borderless_enabled = true;
+    void* saved_create = reinterpret_cast<void*>(original_create_device);
+    if (acv::install_vtable_hook(d3d, acv::d3d9_create_device_slot,
+            reinterpret_cast<void*>(&hooked_create_device), &saved_create)) {
+        original_create_device = reinterpret_cast<D3D9CreateDevice>(saved_create);
+        log_message("BORDERLESS: enabled (CreateDevice/Reset vtable hook installed)");
+        maybe_enable_dinput_nowinkey();
+    } else {
+        borderless_enabled = false;
+        log_message("BORDERLESS_FAILED: could not hook IDirect3D9::CreateDevice");
+    }
+}
 extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT version) {
     using Function = IDirect3D9* (WINAPI*)(UINT);
     auto function = reinterpret_cast<Function>(real_export("Direct3DCreate9"));
@@ -749,6 +897,7 @@ extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT version) {
         result->Release();
         return nullptr;
     }
+    maybe_enable_borderless(result);
     return result;
 }
 extern "C" HRESULT WINAPI Direct3DCreate9Ex(UINT version,IDirect3D9Ex** output) {
@@ -760,6 +909,7 @@ extern "C" HRESULT WINAPI Direct3DCreate9Ex(UINT version,IDirect3D9Ex** output) 
         if (output && *output) { (*output)->Release(); *output = nullptr; }
         return E_FAIL;
     }
+    if (SUCCEEDED(result) && output && *output) maybe_enable_borderless(*output);
     return result;
 }
 #define FORWARD_RESULT(type,name,args,values,fallback) \

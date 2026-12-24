@@ -5,7 +5,7 @@ static void* WINAPI upload_allocate(HANDLE heap,DWORD flags,SIZE_T size) {
     return fail_upload_allocation ? nullptr : HeapAlloc(heap,flags,size);
 }
 #define HeapAlloc upload_allocate
-#include "d3d9_proxy.cpp"
+#include "../src/d3d9_proxy.cpp"
 #undef HeapAlloc
 #ifdef NDEBUG
 #undef NDEBUG

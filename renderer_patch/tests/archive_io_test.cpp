@@ -1,7 +1,7 @@
 // CPU-only candidate policies and temporary-file I/O. No game access, hooks or GPU.
-#include "archive_io.hpp"
-#include "archive_file_read.hpp"
-#include "archive_io_guards.hpp"
+#include "../include/archive_io.hpp"
+#include "../include/archive_file_read.hpp"
+#include "../include/archive_io_guards.hpp"
 #include <windows.h>
 #include <stdlib.h>
 #include <string.h>

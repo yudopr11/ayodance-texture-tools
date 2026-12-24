@@ -7,8 +7,8 @@
 
 #ifdef ACV_BOUNDARY_TEST_HOST
 #include <stdint.h>
-#include "patch_threads.hpp"
-#include "patch_publish.hpp"
+#include "../include/patch_threads.hpp"
+#include "../include/patch_publish.hpp"
 static acv::NextThread real_next;
 static acv::QueryThread real_query;
 static HANDLE ready_event, stop_event, child_thread;
