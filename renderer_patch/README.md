@@ -149,9 +149,19 @@ test discovery can launch the installed converter and ESRGAN; see the
 Downloaded tools and build outputs are Git-ignored and obtained or built separately.
 
 The build runs standalone C SEH and C++ archive-phase serialization,
-metadata/alpha, archive-I/O policy, CPU-only diagnostic and fake-COM
-lifecycle/patch-rollback and loader-boundary tests: **seven CPU executables** in
-all. It then creates:
+metadata/alpha, archive-I/O policy, CPU-only diagnostic, borderless-window and
+fake-COM lifecycle/patch-rollback and loader-boundary tests: **eight CPU
+executables** in all. Sources are organized under:
+
+```text
+renderer_patch/
+  src/       # d3d9_proxy.cpp, patch_boundary.cpp, archive_phase_seh.c, gpu_probe.cpp
+  include/   # borderless_window.hpp, texture_metadata.hpp, trace_crc.hpp, archive_*.hpp/.h, patch_*.hpp
+  def/       # d3d9.def, d3d9_cache_test.def, patch_boundary_test.def
+  tests/     # *_test.cpp, *_test.c, archive_phase_unwind_test.c, archive_io_emulator.cpp
+```
+
+It then creates:
 
 - `renderer_patch/build/cache-test/` (scoped two-DLL bundle, `TESTING.md` and hash manifest)
 - `renderer_patch/build/d3d9.dll` (deliberately inactive)
@@ -175,6 +185,32 @@ process-memory savings. For
 example, append the paths to a staged P8 and depth-one volume DDS after the DLLs.
 
 This probe loads the built DLL, checks its exports and refusal of the wrong executable, parses a marked DDS with the actual D3DX DLL, and attempts real texture creation/locking. It does not launch, attach to, or modify the game. Exit 0 is a pass; exit 3 means GPU checks were blocked. A passing probe still does not validate the live game's patched x86 call sites.
+
+## Opt-in borderless fullscreen
+
+Borderless fullscreen is **disabled by default** (zero vtable or DirectInput IAT hooks are installed when off). Enable it by either:
+
+- creating an empty `borderless.enabled` file beside `Audition.exe` / `d3d9.dll`, or
+- setting `ACV_BORDERLESS=1` in the launching environment.
+
+Recommended `Config.ini`: `WINMODE=1` with your monitor's native `WIDTH` and `HEIGHT` (e.g. `2560`×`1440`). Do **not** place a local `dinput8.dll` proxy beside `Audition.exe`; the client checks that `dinput8.dll` resolves to the Windows system directory and otherwise fails with `DirectInput8Create() Error!`.
+
+When enabled in the scoped bundle:
+
+- Hooks `IDirect3D9::CreateDevice` and `IDirect3DDevice9::Reset` (vtable slot `16`), forces `Windowed = TRUE` / `FullScreen_RefreshRateInHz = 0`, strips frame/caption styles, sets `WS_POPUP`, and resizes the window to its monitor rect.
+- Hooks the client's `.rdata` `DirectInput8Create` IAT slot near `layout->slot_addr` (layout-independent, falling back to the PE import directory) and clears `DISCL_NOWINKEY` (`0x16 -> 0x06`) in `IDirectInputDevice8::SetCooperativeLevel`, restoring the Windows key while keeping the real system `dinput8.dll`.
+
+Expected `renderer-patch.log` lines when active:
+
+```text
+BORDERLESS: enabled (CreateDevice/Reset vtable hook installed)
+DINPUT_NOWINKEY: IAT hooked slot=...
+BORDERLESS_APPLIED: stage=CreateDevice hwnd=... rect=0,0,2560x1440
+DINPUT_NOWINKEY: enabled (CreateDevice/SetCooperativeLevel hook installed)
+DINPUT_NOWINKEY: stripped flags 0x16 -> 0x06 hwnd=...
+```
+
+To turn borderless off, remove `borderless.enabled` and clear `ACV_BORDERLESS` before the next launch.
 
 ## Minimal logging (default)
 
