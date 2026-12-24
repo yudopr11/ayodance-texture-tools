@@ -6,11 +6,12 @@ Thanks for helping improve the tools. Start with the [user guide](./README.md) a
 ## Development setup
 
 Run from the repository root. Use this project's environment, not a sibling
-project's `.venv`. Python **3.11 or 3.12** is recommended for the full workflow.
+project's `.venv`. Python **3.14** is recommended for the full workflow
+(newest version with prebuilt Windows `onnxruntime-directml` wheels).
 
 ```powershell
-uv venv --python 3.12
-uv pip install --python .venv/Scripts/python.exe -r requirements-upscale.txt numpy==1.26.4
+uv venv --python 3.14
+uv pip install --python .venv/Scripts/python.exe -r requirements-upscale.txt numpy==2.5.5
 ```
 
 NumPy is needed for the mocked ONNX pixel/padding tests; no runtime/model is needed.
