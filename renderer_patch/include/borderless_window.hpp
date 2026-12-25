@@ -118,7 +118,7 @@ inline void configure_borderless_pp(D3DPRESENT_PARAMETERS* pp) {
     pp->FullScreen_RefreshRateInHz = 0;
 }
 
-inline bool apply_borderless_window(HWND hwnd, const RECT& rect) {
+inline bool apply_borderless_window(HWND hwnd, const RECT& rect, bool allow_zorder = true, bool* out_changed = nullptr) {
     if (!hwnd || !IsWindow(hwnd)) return false;
     LONG width = rect.right - rect.left;
     LONG height = rect.bottom - rect.top;
@@ -126,24 +126,140 @@ inline bool apply_borderless_window(HWND hwnd, const RECT& rect) {
 
     LONG_PTR old_style = GetWindowLongPtrA(hwnd, GWL_STYLE);
     LONG_PTR new_style = borderless_style(old_style);
-    if (new_style != old_style) SetWindowLongPtrA(hwnd, GWL_STYLE, new_style);
+    bool style_changed = new_style != old_style;
+    if (style_changed) SetWindowLongPtrA(hwnd, GWL_STYLE, new_style);
 
     LONG_PTR old_ex = GetWindowLongPtrA(hwnd, GWL_EXSTYLE);
     LONG_PTR new_ex = borderless_ex_style(old_ex);
-    if (new_ex != old_ex) SetWindowLongPtrA(hwnd, GWL_EXSTYLE, new_ex);
+    bool ex_changed = new_ex != old_ex;
+    if (ex_changed) SetWindowLongPtrA(hwnd, GWL_EXSTYLE, new_ex);
 
-    return SetWindowPos(hwnd, HWND_TOP, rect.left, rect.top, width, height,
-                        SWP_FRAMECHANGED | SWP_NOOWNERZORDER) != FALSE;
+    RECT current{};
+    bool have_rect = GetWindowRect(hwnd, &current) != FALSE;
+    bool rect_changed = !have_rect ||
+        current.left != rect.left || current.top != rect.top ||
+        current.right != rect.right || current.bottom != rect.bottom;
+
+    bool changed = style_changed || ex_changed || rect_changed;
+    if (out_changed) *out_changed = changed;
+    if (!changed) return true;
+
+    UINT flags = SWP_NOOWNERZORDER;
+    if (style_changed || ex_changed) flags |= SWP_FRAMECHANGED;
+    if (!allow_zorder) flags |= SWP_NOZORDER | SWP_NOACTIVATE;
+
+    return SetWindowPos(hwnd, allow_zorder ? HWND_TOP : nullptr, rect.left, rect.top, width, height,
+                        flags) != FALSE;
 }
 
-inline bool apply_borderless_to_monitor(HWND hwnd, RECT* out_rect) {
+inline bool apply_borderless_to_monitor(HWND hwnd, RECT* out_rect, bool allow_zorder = true, bool* out_changed = nullptr) {
     if (!hwnd || !IsWindow(hwnd)) return false;
     HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO info{};
     info.cbSize = sizeof info;
     if (!monitor || !GetMonitorInfoA(monitor, &info)) return false;
     if (out_rect) *out_rect = info.rcMonitor;
-    return apply_borderless_window(hwnd, info.rcMonitor);
+    return apply_borderless_window(hwnd, info.rcMonitor, allow_zorder, out_changed);
+}
+
+struct FpsConfig {
+    bool enabled;
+    int fps;    // 0 = uncapped, >0 = target FPS cap
+    int bg_fps; // 0 = same as fps, >0 = target FPS cap when unfocused
+};
+
+inline bool is_window_foreground(HWND target, HWND foreground) {
+    if (!target || !foreground) return true;
+    if (target == foreground) return true;
+    return GetAncestor(foreground, GA_ROOTOWNER) == target ||
+           GetAncestor(target, GA_ROOTOWNER) == foreground;
+}
+
+inline int clamp_fps_value(int value) {
+    if (value < 0) return 0;
+    if (value > 1000) return 1000;
+    return value;
+}
+
+inline int effective_fps_cap(const FpsConfig& cfg, bool focused) {
+    if (!cfg.enabled) return 0;
+    if (!focused && cfg.bg_fps > 0) return cfg.bg_fps;
+    return cfg.fps;
+}
+
+inline FpsConfig load_fps_config(const char* module_path) {
+    FpsConfig cfg{false, 0, 0};
+    char env[16]{};
+    DWORD n = GetEnvironmentVariableA("ACV_FPS_CAP", env, sizeof env);
+    if (n > 0 && n < sizeof env) {
+        cfg.enabled = true;
+        cfg.fps = clamp_fps_value(atoi(env));
+        char bg_env[16]{};
+        DWORD bn = GetEnvironmentVariableA("ACV_BG_FPS_CAP", bg_env, sizeof bg_env);
+        if (bn > 0 && bn < sizeof bg_env) cfg.bg_fps = clamp_fps_value(atoi(bg_env));
+        return cfg;
+    }
+    char ini[MAX_PATH];
+    if (!module_path || strlen(module_path) >= sizeof ini) return cfg;
+    strcpy(ini, module_path);
+    char* slash = strrchr(ini, '\\');
+    if (!slash || size_t(slash - ini) + sizeof("\\fps.ini") > sizeof ini) return cfg;
+    strcpy(slash, "\\fps.ini");
+    DWORD attrs = GetFileAttributesA(ini);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return cfg;
+    cfg.enabled = true;
+    cfg.fps = clamp_fps_value(static_cast<int>(GetPrivateProfileIntA("fps", "fps", 0, ini)));
+    cfg.bg_fps = clamp_fps_value(static_cast<int>(GetPrivateProfileIntA("fps", "bg_fps", 0, ini)));
+    return cfg;
+}
+
+inline bool is_frame_cap_sleep_caller(const void* ret_addr) {
+    if (!ret_addr) return false;
+    auto addr = reinterpret_cast<uintptr_t>(ret_addr);
+    if (addr < 21) return false;
+    auto* p = reinterpret_cast<const uint8_t*>(ret_addr);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(p - 21, &mbi, sizeof mbi)) return false;
+    uintptr_t start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    uintptr_t end = start + mbi.RegionSize;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+    if (addr - 21 < start || addr > end) return false;
+    // Matches Audition's hardcoded 200 FPS limiter:
+    //   movss xmm0, [g_fps]     ; f3 0f 10 05 <addr>
+    //   comiss xmm0, [40.0f]    ; 0f 2f 05 <addr>
+    //   jbe +4                  ; 76 04
+    //   push 5                  ; 6a 05
+    //   call esi (Sleep)        ; ff d6   <-- ret_addr is right after call
+    return p[-21] == 0xf3 && p[-20] == 0x0f && p[-19] == 0x10 && p[-18] == 0x05 &&
+           p[-13] == 0x0f && p[-12] == 0x2f && p[-11] == 0x05 &&
+           p[-6] == 0x76 && p[-5] == 0x04 &&
+           p[-4] == 0x6a && p[-3] == 0x05 &&
+           p[-2] == 0xff && p[-1] == 0xd6;
+}
+
+inline bool is_focus_loop_sleep_caller(const void* ret_addr) {
+    if (!ret_addr) return false;
+    auto addr = reinterpret_cast<uintptr_t>(ret_addr);
+    if (addr < 17) return false;
+    auto* p = reinterpret_cast<const uint8_t*>(ret_addr);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(p - 17, &mbi, sizeof mbi)) return false;
+    uintptr_t start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    uintptr_t end = start + mbi.RegionSize;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+    if (addr - 17 < start || addr + 7 > end) return false;
+    // Matches Audition's unfocused PeekMessageA loop:
+    //   cmp dword [g_app_active], 0  ; 83 3d <addr> 00
+    //   jne skip                     ; 0f 85 <rel32>
+    //   push 100                     ; 6a 64
+    //   call edi (Sleep)             ; ff d7
+    //   cmp dword [g_app_active], 0  ; 83 3d <addr> 00   <-- ret_addr
+    return p[-17] == 0x83 && p[-16] == 0x3d && p[-11] == 0x00 &&
+           p[-10] == 0x0f && p[-9] == 0x85 &&
+           p[-4] == 0x6a && p[-3] == 0x64 &&
+           p[-2] == 0xff && p[-1] == 0xd7 &&
+           p[0] == 0x83 && p[1] == 0x3d && p[6] == 0x00 &&
+           memcmp(p - 15, p + 2, 4) == 0;
 }
 
 inline bool install_vtable_hook(void* com_object, size_t slot_index, void* replacement, void** original_out) {
