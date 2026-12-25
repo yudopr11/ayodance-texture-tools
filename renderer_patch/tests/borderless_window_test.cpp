@@ -73,6 +73,38 @@ static void test_vtable_hook() {
     assert(found == &table[3]);
     assert(acv::find_pointer_slot_near(reinterpret_cast<uintptr_t>(&table[5]), 64,
                                        reinterpret_cast<void*>(&fake_hook)) == nullptr);
+
+    uint8_t match_seq[24] = {
+        0x83, 0x3d, 0x44, 0x6d, 0x02, 0x03, 0x00,
+        0x0f, 0x85, 0xc9, 0x00, 0x00, 0x00,
+        0x6a, 0x64,
+        0xff, 0xd7,
+        0x83, 0x3d, 0x44, 0x6d, 0x02, 0x03, 0x00,
+    };
+    assert(acv::is_focus_loop_sleep_caller(match_seq + 17));
+    match_seq[14] = 0x10;
+    assert(!acv::is_focus_loop_sleep_caller(match_seq + 17));
+    match_seq[14] = 0x64;
+    match_seq[19] = 0x45;
+    assert(!acv::is_focus_loop_sleep_caller(match_seq + 17));
+
+    uint8_t fps_seq[21] = {
+        0xf3, 0x0f, 0x10, 0x05, 0xec, 0x21, 0xc4, 0x03,
+        0x0f, 0x2f, 0x05, 0x88, 0xbb, 0xd8, 0x00,
+        0x76, 0x04,
+        0x6a, 0x05,
+        0xff, 0xd6,
+    };
+    assert(acv::is_frame_cap_sleep_caller(fps_seq + 21));
+    fps_seq[18] = 0x04;
+    assert(!acv::is_frame_cap_sleep_caller(fps_seq + 21));
+
+    acv::FpsConfig cfg{true, 240, 60};
+    assert(acv::effective_fps_cap(cfg, true) == 240);
+    assert(acv::effective_fps_cap(cfg, false) == 60);
+    cfg.bg_fps = 0;
+    assert(acv::effective_fps_cap(cfg, false) == 240);
+    assert(acv::effective_fps_cap(acv::FpsConfig{false, 240, 60}, true) == 0);
 }
 
 static void test_apply_borderless_window() {
@@ -85,7 +117,9 @@ static void test_apply_borderless_window() {
     assert(hwnd != nullptr);
 
     RECT target{10, 20, 410, 320};
-    assert(acv::apply_borderless_window(hwnd, target));
+    bool changed = false;
+    assert(acv::apply_borderless_window(hwnd, target, true, &changed));
+    assert(changed);
 
     LONG_PTR style = GetWindowLongPtrA(hwnd, GWL_STYLE);
     LONG_PTR ex_style = GetWindowLongPtrA(hwnd, GWL_EXSTYLE);
@@ -97,6 +131,10 @@ static void test_apply_borderless_window() {
     assert(GetWindowRect(hwnd, &actual));
     assert(actual.left == target.left && actual.top == target.top &&
            actual.right == target.right && actual.bottom == target.bottom);
+
+    // Calling again with unchanged style and rect must be a no-op.
+    assert(acv::apply_borderless_window(hwnd, target, false, &changed));
+    assert(!changed);
     DestroyWindow(hwnd);
 }
 
@@ -124,6 +162,27 @@ static void test_requested_flag() {
     assert(acv::borderless_requested(fake_dll));
     DeleteFileA(marker);
     assert(!acv::borderless_requested(fake_dll));
+
+    SetEnvironmentVariableA("ACV_FPS_CAP", nullptr);
+    SetEnvironmentVariableA("ACV_BG_FPS_CAP", nullptr);
+    assert(!acv::load_fps_config(fake_dll).enabled);
+
+    SetEnvironmentVariableA("ACV_FPS_CAP", "144");
+    SetEnvironmentVariableA("ACV_BG_FPS_CAP", "30");
+    acv::FpsConfig env_cfg = acv::load_fps_config(nullptr);
+    assert(env_cfg.enabled && env_cfg.fps == 144 && env_cfg.bg_fps == 30);
+    SetEnvironmentVariableA("ACV_FPS_CAP", nullptr);
+    SetEnvironmentVariableA("ACV_BG_FPS_CAP", nullptr);
+
+    char ini[MAX_PATH]{};
+    snprintf(ini, sizeof ini, "%sfps.ini", temp_dir);
+    DeleteFileA(ini);
+    assert(!acv::load_fps_config(fake_dll).enabled);
+    WritePrivateProfileStringA("fps", "fps", "240", ini);
+    WritePrivateProfileStringA("fps", "bg_fps", "60", ini);
+    acv::FpsConfig ini_cfg = acv::load_fps_config(fake_dll);
+    assert(ini_cfg.enabled && ini_cfg.fps == 240 && ini_cfg.bg_fps == 60);
+    DeleteFileA(ini);
 }
 
 int main() {

@@ -39,12 +39,24 @@ using D3D9DeviceReset = HRESULT (WINAPI*)(IDirect3DDevice9*,D3DPRESENT_PARAMETER
 using DI8CreateFn = HRESULT (WINAPI*)(HINSTANCE,DWORD,REFIID,LPVOID*,LPUNKNOWN);
 using DI8CreateDeviceFn = HRESULT (WINAPI*)(void*,REFGUID,void**,LPUNKNOWN);
 using DI8SetCoopFn = HRESULT (WINAPI*)(void*,HWND,DWORD);
+using SleepFn = VOID (WINAPI*)(DWORD);
 static D3D9CreateDevice original_create_device;
 static D3D9DeviceReset original_device_reset;
 static DI8CreateFn original_di8_create;
 static DI8CreateDeviceFn original_di8_create_device;
 static DI8SetCoopFn original_di8_set_coop;
+static SleepFn original_sleep;
 static bool di8_iat_hooked;
+static bool sleep_iat_hooked;
+static bool focus_sleep_fix_enabled;
+static acv::FpsConfig fps_config;
+static bool fps_timer_period_set;
+static LARGE_INTEGER qpc_freq;
+static LONGLONG next_frame_qpc;
+static volatile LONG focus_sleep_logged;
+static volatile LONG frame_cap_logged;
+static void* volatile cached_focus_sleep_ret;
+static void* volatile cached_frame_cap_ret;
 static volatile LONG upload_sequence;
 static SRWLOCK log_lock = SRWLOCK_INIT;
 
@@ -756,12 +768,32 @@ unsupported:
     log_message("INACTIVE: recovered v64 signatures/imports not present; no renderer fix enabled");
     return FALSE;
 }
-static void log_borderless_applied(const char* stage, HWND hwnd, const RECT& rect, bool ok) {
-    char msg[256];
-    snprintf(msg, sizeof msg,
-        "BORDERLESS_%s: stage=%s hwnd=%p rect=%ld,%ld,%ldx%ld",
-        ok ? "APPLIED" : "FAILED", stage, static_cast<void*>(hwnd),
-        rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+static double borderless_elapsed_ms(const LARGE_INTEGER& start, const LARGE_INTEGER& end) {
+    LARGE_INTEGER freq{};
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 0.0;
+    return static_cast<double>(end.QuadPart - start.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+}
+static void log_borderless_applied(const char* stage, HWND hwnd, const RECT& rect, bool ok,
+                                   bool changed, double elapsed_ms, const D3DPRESENT_PARAMETERS* raw_pp) {
+    char msg[320];
+    if (raw_pp) {
+        snprintf(msg, sizeof msg,
+            "BORDERLESS_%s: stage=%s hwnd=%p rect=%ld,%ld,%ldx%ld changed=%d ms=%.1f orig_win=%d bb=%ux%u swap=%u interval=0x%08lx",
+            ok ? "APPLIED" : "FAILED", stage, static_cast<void*>(hwnd),
+            rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+            changed ? 1 : 0, elapsed_ms,
+            raw_pp->Windowed ? 1 : 0,
+            static_cast<unsigned int>(raw_pp->BackBufferWidth),
+            static_cast<unsigned int>(raw_pp->BackBufferHeight),
+            static_cast<unsigned int>(raw_pp->SwapEffect),
+            static_cast<unsigned long>(raw_pp->PresentationInterval));
+    } else {
+        snprintf(msg, sizeof msg,
+            "BORDERLESS_%s: stage=%s hwnd=%p rect=%ld,%ld,%ldx%ld changed=%d ms=%.1f",
+            ok ? "APPLIED" : "FAILED", stage, static_cast<void*>(hwnd),
+            rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+            changed ? 1 : 0, elapsed_ms);
+    }
     log_message(msg);
 }
 static HRESULT WINAPI hooked_device_reset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* pp) {
@@ -772,12 +804,17 @@ static HRESULT WINAPI hooked_device_reset(IDirect3DDevice9* device, D3DPRESENT_P
         acv::configure_borderless_pp(&modified);
         effective = &modified;
     }
+    LARGE_INTEGER start{};
+    LARGE_INTEGER end{};
+    if (borderless_enabled) QueryPerformanceCounter(&start);
     HRESULT result = original_device_reset(device, effective);
     if (borderless_enabled && SUCCEEDED(result)) {
+        QueryPerformanceCounter(&end);
         HWND target = acv::resolve_target_window(effective, borderless_focus_window);
         RECT rect{};
-        bool ok = acv::apply_borderless_to_monitor(target, &rect);
-        log_borderless_applied("Reset", target, rect, ok);
+        bool changed = false;
+        bool ok = acv::apply_borderless_to_monitor(target, &rect, false, &changed);
+        log_borderless_applied("Reset", target, rect, ok, changed, borderless_elapsed_ms(start, end), pp);
     }
     return result;
 }
@@ -791,8 +828,12 @@ static HRESULT WINAPI hooked_create_device(IDirect3D9* d3d, UINT adapter, D3DDEV
         effective = &modified;
         borderless_focus_window = focus_window;
     }
+    LARGE_INTEGER start{};
+    LARGE_INTEGER end{};
+    if (borderless_enabled) QueryPerformanceCounter(&start);
     HRESULT result = original_create_device(d3d, adapter, device_type, focus_window, behavior_flags, effective, out_device);
     if (borderless_enabled && SUCCEEDED(result) && out_device && *out_device) {
+        QueryPerformanceCounter(&end);
         void* saved_reset = reinterpret_cast<void*>(original_device_reset);
         if (acv::install_vtable_hook(*out_device, acv::d3d9_device_reset_slot,
                 reinterpret_cast<void*>(&hooked_device_reset), &saved_reset)) {
@@ -802,8 +843,9 @@ static HRESULT WINAPI hooked_create_device(IDirect3D9* d3d, UINT adapter, D3DDEV
         }
         HWND target = acv::resolve_target_window(effective, focus_window);
         RECT rect{};
-        bool ok = acv::apply_borderless_to_monitor(target, &rect);
-        log_borderless_applied("CreateDevice", target, rect, ok);
+        bool changed = false;
+        bool ok = acv::apply_borderless_to_monitor(target, &rect, true, &changed);
+        log_borderless_applied("CreateDevice", target, rect, ok, changed, borderless_elapsed_ms(start, end), pp);
     }
     return result;
 }
@@ -871,11 +913,119 @@ static void maybe_enable_dinput_nowinkey() {
         log_message("DINPUT_NOWINKEY_FAILED: could not patch DirectInput8Create IAT slot");
     }
 }
+static void ensure_high_res_timer() {
+    if (fps_timer_period_set) return;
+    fps_timer_period_set = true;
+    HMODULE winmm = GetModuleHandleA("winmm.dll");
+    if (!winmm) winmm = LoadLibraryA("winmm.dll");
+    if (!winmm) return;
+    using TimeBeginPeriodFn = UINT (WINAPI*)(UINT);
+    auto begin_period = reinterpret_cast<TimeBeginPeriodFn>(GetProcAddress(winmm, "timeBeginPeriod"));
+    if (begin_period) begin_period(1);
+}
+static void pace_frame_to_fps(int target_fps) {
+    if (target_fps <= 0) {
+        next_frame_qpc = 0;
+        return;
+    }
+    if (qpc_freq.QuadPart <= 0 && (!QueryPerformanceFrequency(&qpc_freq) || qpc_freq.QuadPart <= 0)) return;
+    ensure_high_res_timer();
+    LONGLONG frame_ticks = qpc_freq.QuadPart / target_fps;
+    LONGLONG sleep_margin_ticks = qpc_freq.QuadPart / 400; // ~2.5 ms before deadline
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    if (next_frame_qpc == 0 || now.QuadPart > next_frame_qpc + frame_ticks) {
+        next_frame_qpc = now.QuadPart + frame_ticks;
+        return;
+    }
+    while (now.QuadPart < next_frame_qpc) {
+        LONGLONG remaining = next_frame_qpc - now.QuadPart;
+        if (remaining > sleep_margin_ticks) {
+            original_sleep(1);
+        } else {
+            YieldProcessor();
+        }
+        QueryPerformanceCounter(&now);
+    }
+    next_frame_qpc += frame_ticks;
+}
+static VOID WINAPI hooked_sleep(DWORD ms) {
+    if (focus_sleep_fix_enabled && ms == 100) {
+        void* ret = __builtin_return_address(0);
+        if (ret == cached_focus_sleep_ret || acv::is_focus_loop_sleep_caller(ret)) {
+            if (!cached_focus_sleep_ret) cached_focus_sleep_ret = ret;
+            if (InterlockedCompareExchange(&focus_sleep_logged, 1, 0) == 0) {
+                char msg[128];
+                snprintf(msg, sizeof msg, "BORDERLESS_FOCUS_SLEEP: replaced 100ms->0ms at ret=%p", ret);
+                log_message(msg);
+            }
+            original_sleep(0);
+            return;
+        }
+    }
+    if (fps_config.enabled && ms == 5) {
+        void* ret = __builtin_return_address(0);
+        if (ret == cached_frame_cap_ret || acv::is_frame_cap_sleep_caller(ret)) {
+            if (!cached_frame_cap_ret) cached_frame_cap_ret = ret;
+            if (InterlockedCompareExchange(&frame_cap_logged, 1, 0) == 0) {
+                char msg[160];
+                snprintf(msg, sizeof msg,
+                         "FPS_LIMIT: replaced hardcoded Sleep(5) at ret=%p (fps=%d bg_fps=%d)",
+                         ret, fps_config.fps, fps_config.bg_fps);
+                log_message(msg);
+            }
+            bool focused = acv::is_window_foreground(borderless_focus_window, GetForegroundWindow());
+            pace_frame_to_fps(acv::effective_fps_cap(fps_config, focused));
+            return;
+        }
+    }
+    original_sleep(ms);
+}
+static void maybe_enable_sleep_iat_hook() {
+    if (sleep_iat_hooked) return;
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    if (!k32) return;
+    FARPROC proc = GetProcAddress(k32, "Sleep");
+    if (!proc) return;
+    void* target = reinterpret_cast<void*>(proc);
+    void** slot = nullptr;
+    if (active_iat_hint) {
+        slot = acv::find_pointer_slot_near(active_iat_hint, 0x4000u, target);
+    }
+    if (!slot) {
+        slot = acv::find_iat_slot_by_proc(GetModuleHandleW(nullptr), "kernel32.dll", target);
+    }
+    if (!slot) {
+        log_message("SLEEP_HOOK_SKIP: Sleep IAT slot not found");
+        return;
+    }
+    void* saved = reinterpret_cast<void*>(original_sleep);
+    if (acv::replace_pointer_slot(slot, reinterpret_cast<void*>(&hooked_sleep), &saved)) {
+        original_sleep = reinterpret_cast<SleepFn>(saved);
+        sleep_iat_hooked = true;
+        char msg[128];
+        snprintf(msg, sizeof msg, "SLEEP_HOOK: IAT hooked slot=%p", static_cast<void*>(slot));
+        log_message(msg);
+    } else {
+        log_message("SLEEP_HOOK_FAILED: could not patch Sleep IAT slot");
+    }
+}
 static void maybe_enable_borderless(IDirect3D9* d3d) {
     if (!d3d) return;
     char module_path[MAX_PATH]{};
     DWORD module_size = GetModuleFileNameA(self_module, module_path, MAX_PATH);
-    if (!acv::borderless_requested(module_size && module_size < MAX_PATH ? module_path : nullptr)) return;
+    const char* path = module_size && module_size < MAX_PATH ? module_path : nullptr;
+    acv::FpsConfig cfg = acv::load_fps_config(path);
+    if (cfg.enabled) {
+        fps_config = cfg;
+        maybe_enable_sleep_iat_hook();
+        if (sleep_iat_hooked) {
+            char msg[128];
+            snprintf(msg, sizeof msg, "FPS_LIMIT: enabled (fps=%d bg_fps=%d)", cfg.fps, cfg.bg_fps);
+            log_message(msg);
+        }
+    }
+    if (!acv::borderless_requested(path)) return;
     borderless_enabled = true;
     void* saved_create = reinterpret_cast<void*>(original_create_device);
     if (acv::install_vtable_hook(d3d, acv::d3d9_create_device_slot,
@@ -883,6 +1033,8 @@ static void maybe_enable_borderless(IDirect3D9* d3d) {
         original_create_device = reinterpret_cast<D3D9CreateDevice>(saved_create);
         log_message("BORDERLESS: enabled (CreateDevice/Reset vtable hook installed)");
         maybe_enable_dinput_nowinkey();
+        focus_sleep_fix_enabled = true;
+        maybe_enable_sleep_iat_hook();
     } else {
         borderless_enabled = false;
         log_message("BORDERLESS_FAILED: could not hook IDirect3D9::CreateDevice");
