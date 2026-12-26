@@ -19,6 +19,12 @@ Read `README.md`, `CONTRIBUTING.md` and the relevant guide before changing a wor
 - Preserve path/trust-boundary checks, overwrite refusal and the **64 MiB** limit
   per stored/decoded payload and decoded index. Native Blowfish/Rijndael and format
   constants must not be replaced as a security cleanup.
+- For `renderer_patch/` C/C++ edits, review for bugs, race conditions and hot-path
+  overhead before building: publish `original_*` pointers before patching live
+  IAT/vtable slots, never run `Interlocked*` on `PAGE_READONLY` memory before
+  `VirtualProtect`, keep `WndProc` subclasses lock-free/reentrancy-safe, avoid
+  per-call syscalls on hot hooks (`Sleep`, `WndProc`), and verify with
+  `renderer_patch/build.py` and `pi-lens`.
 
 Safe default (no converter/GPU workload):
 

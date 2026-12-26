@@ -52,7 +52,7 @@ inline void** find_iat_slot_by_proc(void* module_base, const char* dll_name, voi
     if (!module_base || !dll_name || !target_proc) return nullptr;
     auto* base = static_cast<uint8_t*>(module_base);
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return nullptr;
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE) return nullptr;
     auto dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
@@ -72,11 +72,16 @@ inline void** find_iat_slot_by_proc(void* module_base, const char* dll_name, voi
 
 inline bool replace_pointer_slot(void** slot, void* replacement, void** original_out) {
     if (!slot || !replacement || !original_out) return false;
+    // Plain read first: slot may live in PAGE_READONLY (.rdata/vtable), where LOCK CMPXCHG faults.
     if (*slot == replacement) return true;
     DWORD old_protect = 0;
     if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protect)) return false;
-    if (!*original_out) *original_out = *slot;
-    *slot = replacement;
+    void* current = *slot;
+    if (current != replacement) {
+        // Publish original BEFORE installing replacement so concurrent callers never see null.
+        InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(original_out), current, nullptr);
+        InterlockedExchangePointer(reinterpret_cast<void* volatile*>(slot), replacement);
+    }
     DWORD ignored = 0;
     VirtualProtect(slot, sizeof(void*), old_protect, &ignored);
     return true;
@@ -162,6 +167,26 @@ inline bool apply_borderless_to_monitor(HWND hwnd, RECT* out_rect, bool allow_zo
     return apply_borderless_window(hwnd, info.rcMonitor, allow_zorder, out_changed);
 }
 
+inline bool clamp_borderless_windowpos(HWND hwnd, WINDOWPOS* wp) {
+    if (!hwnd || !wp || !IsWindow(hwnd)) return false;
+    if ((wp->flags & (SWP_NOMOVE | SWP_NOSIZE)) == (SWP_NOMOVE | SWP_NOSIZE)) return false;
+    if ((wp->flags & SWP_HIDEWINDOW) || IsIconic(hwnd)) return false;
+    if (!(wp->flags & SWP_NOMOVE) && (wp->x <= -30000 || wp->y <= -30000)) return false;
+    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{};
+    info.cbSize = sizeof info;
+    if (!monitor || !GetMonitorInfoA(monitor, &info)) return false;
+    LONG width = info.rcMonitor.right - info.rcMonitor.left;
+    LONG height = info.rcMonitor.bottom - info.rcMonitor.top;
+    if (width <= 0 || height <= 0) return false;
+    wp->x = info.rcMonitor.left;
+    wp->y = info.rcMonitor.top;
+    wp->cx = width;
+    wp->cy = height;
+    wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+    return true;
+}
+
 struct FpsConfig {
     bool enabled;
     int fps;    // 0 = uncapped, >0 = target FPS cap
@@ -213,6 +238,13 @@ inline FpsConfig load_fps_config(const char* module_path) {
     return cfg;
 }
 
+inline bool is_readable_memory(const MEMORY_BASIC_INFORMATION& mbi) {
+    return mbi.State == MEM_COMMIT &&
+           !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+           (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                           PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+}
+
 inline bool is_frame_cap_sleep_caller(const void* ret_addr) {
     if (!ret_addr) return false;
     auto addr = reinterpret_cast<uintptr_t>(ret_addr);
@@ -222,7 +254,7 @@ inline bool is_frame_cap_sleep_caller(const void* ret_addr) {
     if (!VirtualQuery(p - 21, &mbi, sizeof mbi)) return false;
     uintptr_t start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
     uintptr_t end = start + mbi.RegionSize;
-    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+    if (end <= start || !is_readable_memory(mbi)) return false;
     if (addr - 21 < start || addr > end) return false;
     // Matches Audition's hardcoded 200 FPS limiter:
     //   movss xmm0, [g_fps]     ; f3 0f 10 05 <addr>
@@ -240,13 +272,13 @@ inline bool is_frame_cap_sleep_caller(const void* ret_addr) {
 inline bool is_focus_loop_sleep_caller(const void* ret_addr) {
     if (!ret_addr) return false;
     auto addr = reinterpret_cast<uintptr_t>(ret_addr);
-    if (addr < 17) return false;
+    if (addr < 17 || addr > UINTPTR_MAX - 7) return false;
     auto* p = reinterpret_cast<const uint8_t*>(ret_addr);
     MEMORY_BASIC_INFORMATION mbi{};
     if (!VirtualQuery(p - 17, &mbi, sizeof mbi)) return false;
     uintptr_t start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
     uintptr_t end = start + mbi.RegionSize;
-    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+    if (end <= start || !is_readable_memory(mbi)) return false;
     if (addr - 17 < start || addr + 7 > end) return false;
     // Matches Audition's unfocused PeekMessageA loop:
     //   cmp dword [g_app_active], 0  ; 83 3d <addr> 00
@@ -266,15 +298,7 @@ inline bool install_vtable_hook(void* com_object, size_t slot_index, void* repla
     if (!com_object || !replacement || !original_out) return false;
     void** vtable = *reinterpret_cast<void***>(com_object);
     if (!vtable) return false;
-    void** slot = vtable + slot_index;
-    if (*slot == replacement) return true;
-    DWORD old_protect = 0;
-    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protect)) return false;
-    if (!*original_out) *original_out = *slot;
-    *slot = replacement;
-    DWORD ignored = 0;
-    VirtualProtect(slot, sizeof(void*), old_protect, &ignored);
-    return true;
+    return replace_pointer_slot(vtable + slot_index, replacement, original_out);
 }
 
 } // namespace acv
