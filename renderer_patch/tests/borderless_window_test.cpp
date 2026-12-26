@@ -66,6 +66,20 @@ static void test_vtable_hook() {
     assert(acv::replace_pointer_slot(&slot, reinterpret_cast<void*>(&fake_hook), &saved_slot));
     assert(saved_slot == reinterpret_cast<void*>(&fake_original));
 
+    // Verify replace_pointer_slot works on a PAGE_READONLY page (like .rdata IAT / COM vtable).
+    void** ro_page = static_cast<void**>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    assert(ro_page != nullptr);
+    ro_page[0] = reinterpret_cast<void*>(&fake_original);
+    DWORD old_prot = 0;
+    assert(VirtualProtect(ro_page, 4096, PAGE_READONLY, &old_prot));
+    void* saved_ro = nullptr;
+    assert(acv::replace_pointer_slot(&ro_page[0], reinterpret_cast<void*>(&fake_hook), &saved_ro));
+    assert(saved_ro == reinterpret_cast<void*>(&fake_original));
+    assert(ro_page[0] == reinterpret_cast<void*>(&fake_hook));
+    assert(acv::replace_pointer_slot(&ro_page[0], reinterpret_cast<void*>(&fake_hook), &saved_ro));
+    assert(saved_ro == reinterpret_cast<void*>(&fake_original));
+    VirtualFree(ro_page, 0, MEM_RELEASE);
+
     void* table[8]{};
     table[3] = reinterpret_cast<void*>(&fake_original);
     void** found = acv::find_pointer_slot_near(reinterpret_cast<uintptr_t>(&table[5]), 64,
@@ -82,6 +96,9 @@ static void test_vtable_hook() {
         0x83, 0x3d, 0x44, 0x6d, 0x02, 0x03, 0x00,
     };
     assert(acv::is_focus_loop_sleep_caller(match_seq + 17));
+    assert(!acv::is_focus_loop_sleep_caller(nullptr));
+    assert(!acv::is_focus_loop_sleep_caller(reinterpret_cast<const void*>(uintptr_t(8))));
+    assert(!acv::is_focus_loop_sleep_caller(reinterpret_cast<const void*>(UINTPTR_MAX - 2)));
     match_seq[14] = 0x10;
     assert(!acv::is_focus_loop_sleep_caller(match_seq + 17));
     match_seq[14] = 0x64;
@@ -96,8 +113,15 @@ static void test_vtable_hook() {
         0xff, 0xd6,
     };
     assert(acv::is_frame_cap_sleep_caller(fps_seq + 21));
+    assert(!acv::is_frame_cap_sleep_caller(nullptr));
+    assert(!acv::is_frame_cap_sleep_caller(reinterpret_cast<const void*>(uintptr_t(8))));
     fps_seq[18] = 0x04;
     assert(!acv::is_frame_cap_sleep_caller(fps_seq + 21));
+
+    IMAGE_DOS_HEADER bad_dos{};
+    bad_dos.e_magic = IMAGE_DOS_SIGNATURE;
+    bad_dos.e_lfanew = -16;
+    assert(acv::find_iat_slot_by_proc(&bad_dos, "kernel32.dll", reinterpret_cast<void*>(&fake_original)) == nullptr);
 
     acv::FpsConfig cfg{true, 240, 60};
     assert(acv::effective_fps_cap(cfg, true) == 240);
@@ -135,6 +159,38 @@ static void test_apply_borderless_window() {
     // Calling again with unchanged style and rect must be a no-op.
     assert(acv::apply_borderless_window(hwnd, target, false, &changed));
     assert(!changed);
+
+    // clamp_borderless_windowpos must snap post-CreateDevice moves back to monitor rect
+    // while ignoring pure Z-order/activation changes (SWP_NOMOVE | SWP_NOSIZE).
+    WINDOWPOS wp{};
+    wp.x = -8;
+    wp.y = -19;
+    wp.cx = 320;
+    wp.cy = 240;
+    wp.flags = SWP_NOZORDER;
+    assert(acv::clamp_borderless_windowpos(hwnd, &wp));
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof mi;
+    assert(mon && GetMonitorInfoA(mon, &mi));
+    assert(wp.x == mi.rcMonitor.left && wp.y == mi.rcMonitor.top);
+    assert(wp.cx == mi.rcMonitor.right - mi.rcMonitor.left);
+    assert(wp.cy == mi.rcMonitor.bottom - mi.rcMonitor.top);
+
+    WINDOWPOS zorder_only{};
+    zorder_only.x = -8;
+    zorder_only.flags = SWP_NOMOVE | SWP_NOSIZE;
+    assert(!acv::clamp_borderless_windowpos(hwnd, &zorder_only));
+    assert(zorder_only.x == -8);
+
+    WINDOWPOS minimize_pos{};
+    minimize_pos.x = -32000;
+    minimize_pos.y = -32000;
+    minimize_pos.cx = 160;
+    minimize_pos.cy = 28;
+    assert(!acv::clamp_borderless_windowpos(hwnd, &minimize_pos));
+    assert(minimize_pos.x == -32000 && minimize_pos.y == -32000);
+
     DestroyWindow(hwnd);
 }
 

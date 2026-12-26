@@ -17,7 +17,7 @@ static constexpr bool scoped_cache_test = false;
 
 static_assert(sizeof(void*) == 4, "Build for x86 Windows");
 static HMODULE self_module;
-static HMODULE real_d3d9;
+static HMODULE volatile real_d3d9;
 static HANDLE log_file = INVALID_HANDLE_VALUE;
 static const GUID tag_guid = {0xa873069e,0x6206,0x43ef,{0x88,0x48,0x54,0x29,0x43,0x56,0x32,0x58}};
 struct ImageInfo { UINT Width, Height, Depth, MipLevels; D3DFORMAT Format; D3DRESOURCETYPE ResourceType; int ImageFileFormat; };
@@ -33,7 +33,10 @@ static uintptr_t active_reload_ret;
 static uintptr_t active_iat_hint;
 static bool trace_textures;
 static bool borderless_enabled;
-static HWND borderless_focus_window;
+static HWND volatile borderless_focus_window;
+static HWND volatile borderless_subclassed_hwnd;
+static WNDPROC volatile borderless_orig_wndproc;
+static volatile LONG borderless_wndproc_unicode;
 using D3D9CreateDevice = HRESULT (WINAPI*)(IDirect3D9*,UINT,D3DDEVTYPE,HWND,DWORD,D3DPRESENT_PARAMETERS*,IDirect3DDevice9**);
 using D3D9DeviceReset = HRESULT (WINAPI*)(IDirect3DDevice9*,D3DPRESENT_PARAMETERS*);
 using DI8CreateFn = HRESULT (WINAPI*)(HINSTANCE,DWORD,REFIID,LPVOID*,LPUNKNOWN);
@@ -46,17 +49,25 @@ static DI8CreateFn original_di8_create;
 static DI8CreateDeviceFn original_di8_create_device;
 static DI8SetCoopFn original_di8_set_coop;
 static SleepFn original_sleep;
+static SRWLOCK hook_lock = SRWLOCK_INIT;
+static bool hooks_configured;
+static bool d3d9_create_device_hooked;
 static bool di8_iat_hooked;
 static bool sleep_iat_hooked;
 static bool focus_sleep_fix_enabled;
 static acv::FpsConfig fps_config;
-static bool fps_timer_period_set;
-static LARGE_INTEGER qpc_freq;
+static volatile LONG fps_timer_period_set;
+static LONGLONG qpc_freq_ticks;
 static LONGLONG next_frame_qpc;
+static int last_paced_fps;
+static uintptr_t exe_image_start;
+static uintptr_t exe_image_end;
 static volatile LONG focus_sleep_logged;
 static volatile LONG frame_cap_logged;
 static void* volatile cached_focus_sleep_ret;
 static void* volatile cached_frame_cap_ret;
+static void* volatile last_non_focus_sleep_ret;
+static void* volatile last_non_frame_cap_ret;
 static volatile LONG upload_sequence;
 static SRWLOCK log_lock = SRWLOCK_INIT;
 
@@ -113,7 +124,7 @@ static void log_message(const char* message) {
     DWORD mod_size = GetModuleFileNameA(self_module, path, MAX_PATH);
     if (!mod_size || mod_size >= MAX_PATH) return;
     char* slash = strrchr(path, '\\');
-    if (!slash) return;
+    if (!slash || size_t(slash - path) + sizeof("\\diagnostics\\live_image.bin") > sizeof path) return;
     strcpy(slash, "\\diagnostics\\live_image.bin");
     HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) {
@@ -140,14 +151,25 @@ static void log_message(const char* message) {
     log_message("DIAGNOSTIC: successfully dumped live memory image to diagnostics\\live_image.bin");
 }
 static FARPROC real_export(const char* name) {
-    if (!real_d3d9) {
+    HMODULE mod = static_cast<HMODULE>(
+        InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(&real_d3d9), nullptr, nullptr));
+    if (!mod) {
         wchar_t path[MAX_PATH];
         UINT size = GetSystemDirectoryW(path, MAX_PATH);
         if (!size || size + 11 >= MAX_PATH) return nullptr;
         wcscat(path, L"\\d3d9.dll");
-        real_d3d9 = LoadLibraryW(path);
+        HMODULE loaded = LoadLibraryW(path);
+        if (!loaded) return nullptr;
+        void* prev = InterlockedCompareExchangePointer(
+            reinterpret_cast<void* volatile*>(&real_d3d9), loaded, nullptr);
+        if (prev) {
+            FreeLibrary(loaded);
+            mod = static_cast<HMODULE>(prev);
+        } else {
+            mod = loaded;
+        }
     }
-    return real_d3d9 ? GetProcAddress(real_d3d9, name) : nullptr;
+    return mod ? GetProcAddress(mod, name) : nullptr;
 }
 static HRESULT create_tagged(IDirect3DDevice9* device,const void* data,UINT size,
     UINT width,UINT height,UINT mips,DWORD usage,D3DFORMAT format,D3DPOOL pool,
@@ -796,6 +818,98 @@ static void log_borderless_applied(const char* stage, HWND hwnd, const RECT& rec
     }
     log_message(msg);
 }
+static bool install_vtable_hook_locked(void* com_object, size_t slot_index, void* replacement, void** original_out) {
+    AcquireSRWLockExclusive(&hook_lock);
+    bool ok = acv::install_vtable_hook(com_object, slot_index, replacement, original_out);
+    ReleaseSRWLockExclusive(&hook_lock);
+    return ok;
+}
+static void set_focus_window(HWND hwnd) {
+    if (hwnd) {
+        InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&borderless_focus_window), hwnd);
+    }
+}
+static HWND get_focus_window() {
+    return static_cast<HWND>(
+        InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(&borderless_focus_window), nullptr, nullptr));
+}
+static void init_exe_image_bounds() {
+    if (exe_image_end) return;
+    auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
+    if (!base) return;
+    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return;
+    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || !nt->OptionalHeader.SizeOfImage) return;
+    uintptr_t start = reinterpret_cast<uintptr_t>(base);
+    uintptr_t end = start + nt->OptionalHeader.SizeOfImage;
+    if (end > start) {
+        exe_image_start = start;
+        exe_image_end = end;
+    }
+}
+static bool is_ret_in_exe_image(const void* ret_addr) {
+    if (!exe_image_end) return true;
+    auto addr = reinterpret_cast<uintptr_t>(ret_addr);
+    return addr >= exe_image_start && addr < exe_image_end;
+}
+static LRESULT CALLBACK borderless_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    WNDPROC orig = borderless_orig_wndproc;
+    bool is_unicode = borderless_wndproc_unicode != 0;
+    if (msg == WM_NCDESTROY && hwnd == borderless_subclassed_hwnd) {
+        InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&borderless_subclassed_hwnd), nullptr);
+        InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&borderless_orig_wndproc), nullptr);
+    }
+
+    if (borderless_enabled) {
+        if (msg == WM_WINDOWPOSCHANGING && lparam) {
+            acv::clamp_borderless_windowpos(hwnd, reinterpret_cast<WINDOWPOS*>(lparam));
+        } else if (msg == WM_STYLECHANGING && lparam) {
+            auto* ss = reinterpret_cast<STYLESTRUCT*>(lparam);
+            if (wparam == static_cast<WPARAM>(GWL_STYLE)) {
+                ss->styleNew = static_cast<DWORD>(acv::borderless_style(static_cast<LONG_PTR>(ss->styleNew)));
+            } else if (wparam == static_cast<WPARAM>(GWL_EXSTYLE)) {
+                ss->styleNew = static_cast<DWORD>(acv::borderless_ex_style(static_cast<LONG_PTR>(ss->styleNew)));
+            }
+        }
+    }
+    if (orig) {
+        return is_unicode ? CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+                          : CallWindowProcA(orig, hwnd, msg, wparam, lparam);
+    }
+    return is_unicode ? DefWindowProcW(hwnd, msg, wparam, lparam)
+                      : DefWindowProcA(hwnd, msg, wparam, lparam);
+}
+static void ensure_borderless_wndproc(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    if (borderless_subclassed_hwnd == hwnd) return;
+    // Pin self_module so our WndProc can never be unloaded while attached to a live window.
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCSTR>(&borderless_wndproc), &pinned)) {
+        return;
+    }
+    bool is_unicode = IsWindowUnicode(hwnd) != FALSE;
+    LONG_PTR current = is_unicode
+        ? GetWindowLongPtrW(hwnd, GWLP_WNDPROC)
+        : GetWindowLongPtrA(hwnd, GWLP_WNDPROC);
+    if (!current || current == reinterpret_cast<LONG_PTR>(&borderless_wndproc)) return;
+    // Publish original WndProc BEFORE attaching our WndProc (zero locks, reentrancy-safe).
+    InterlockedExchange(&borderless_wndproc_unicode, is_unicode ? 1 : 0);
+    InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&borderless_orig_wndproc),
+                               reinterpret_cast<void*>(current));
+    InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&borderless_subclassed_hwnd), hwnd);
+    LONG_PTR prev = is_unicode
+        ? SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&borderless_wndproc))
+        : SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&borderless_wndproc));
+    if (!prev) {
+        InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&borderless_subclassed_hwnd), nullptr);
+        InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&borderless_orig_wndproc), nullptr);
+    } else if (prev != current && prev != reinterpret_cast<LONG_PTR>(&borderless_wndproc)) {
+        InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&borderless_orig_wndproc),
+                                   reinterpret_cast<void*>(prev));
+    }
+}
 static HRESULT WINAPI hooked_device_reset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* pp) {
     D3DPRESENT_PARAMETERS modified{};
     D3DPRESENT_PARAMETERS* effective = pp;
@@ -810,7 +924,9 @@ static HRESULT WINAPI hooked_device_reset(IDirect3DDevice9* device, D3DPRESENT_P
     HRESULT result = original_device_reset(device, effective);
     if (borderless_enabled && SUCCEEDED(result)) {
         QueryPerformanceCounter(&end);
-        HWND target = acv::resolve_target_window(effective, borderless_focus_window);
+        HWND target = acv::resolve_target_window(effective, get_focus_window());
+        set_focus_window(target);
+        ensure_borderless_wndproc(target);
         RECT rect{};
         bool changed = false;
         bool ok = acv::apply_borderless_to_monitor(target, &rect, false, &changed);
@@ -826,7 +942,7 @@ static HRESULT WINAPI hooked_create_device(IDirect3D9* d3d, UINT adapter, D3DDEV
         modified = *pp;
         acv::configure_borderless_pp(&modified);
         effective = &modified;
-        borderless_focus_window = focus_window;
+        set_focus_window(focus_window);
     }
     LARGE_INTEGER start{};
     LARGE_INTEGER end{};
@@ -834,17 +950,18 @@ static HRESULT WINAPI hooked_create_device(IDirect3D9* d3d, UINT adapter, D3DDEV
     HRESULT result = original_create_device(d3d, adapter, device_type, focus_window, behavior_flags, effective, out_device);
     if (borderless_enabled && SUCCEEDED(result) && out_device && *out_device) {
         QueryPerformanceCounter(&end);
-        void* saved_reset = reinterpret_cast<void*>(original_device_reset);
-        if (acv::install_vtable_hook(*out_device, acv::d3d9_device_reset_slot,
-                reinterpret_cast<void*>(&hooked_device_reset), &saved_reset)) {
-            original_device_reset = reinterpret_cast<D3D9DeviceReset>(saved_reset);
-        } else {
+        if (!install_vtable_hook_locked(*out_device, acv::d3d9_device_reset_slot,
+                reinterpret_cast<void*>(&hooked_device_reset),
+                reinterpret_cast<void**>(&original_device_reset))) {
             log_message("BORDERLESS_WARN: could not hook IDirect3DDevice9::Reset");
         }
         HWND target = acv::resolve_target_window(effective, focus_window);
+        set_focus_window(target);
+        ensure_borderless_wndproc(target);
         RECT rect{};
         bool changed = false;
         bool ok = acv::apply_borderless_to_monitor(target, &rect, true, &changed);
+        if (ok && IsWindowVisible(target)) SetForegroundWindow(target);
         log_borderless_applied("CreateDevice", target, rect, ok, changed, borderless_elapsed_ms(start, end), pp);
     }
     return result;
@@ -863,11 +980,9 @@ static HRESULT WINAPI hooked_di8_set_coop(void* device, HWND hwnd, DWORD flags) 
 static HRESULT WINAPI hooked_di8_create_device(void* di8, REFGUID guid, void** out_device, LPUNKNOWN outer) {
     HRESULT result = original_di8_create_device(di8, guid, out_device, outer);
     if (SUCCEEDED(result) && out_device && *out_device) {
-        void* saved = reinterpret_cast<void*>(original_di8_set_coop);
-        if (acv::install_vtable_hook(*out_device, acv::dinput8_device_set_coop_slot,
-                reinterpret_cast<void*>(&hooked_di8_set_coop), &saved)) {
-            original_di8_set_coop = reinterpret_cast<DI8SetCoopFn>(saved);
-        }
+        install_vtable_hook_locked(*out_device, acv::dinput8_device_set_coop_slot,
+            reinterpret_cast<void*>(&hooked_di8_set_coop),
+            reinterpret_cast<void**>(&original_di8_set_coop));
     }
     return result;
 }
@@ -875,21 +990,29 @@ static HRESULT WINAPI hooked_di8_create(HINSTANCE hinst, DWORD version, REFIID r
                                         LPVOID* ppv_out, LPUNKNOWN punk_outer) {
     HRESULT result = original_di8_create(hinst, version, riidltf, ppv_out, punk_outer);
     if (SUCCEEDED(result) && ppv_out && *ppv_out) {
-        void* saved = reinterpret_cast<void*>(original_di8_create_device);
-        if (acv::install_vtable_hook(*ppv_out, acv::dinput8_create_device_slot,
-                reinterpret_cast<void*>(&hooked_di8_create_device), &saved)) {
-            original_di8_create_device = reinterpret_cast<DI8CreateDeviceFn>(saved);
-            log_message("DINPUT_NOWINKEY: enabled (CreateDevice/SetCooperativeLevel hook installed)");
+        if (install_vtable_hook_locked(*ppv_out, acv::dinput8_create_device_slot,
+                reinterpret_cast<void*>(&hooked_di8_create_device),
+                reinterpret_cast<void**>(&original_di8_create_device))) {
+            static volatile LONG di8_hook_logged;
+            if (InterlockedCompareExchange(&di8_hook_logged, 1, 0) == 0) {
+                log_message("DINPUT_NOWINKEY: enabled (CreateDevice/SetCooperativeLevel hook installed)");
+            }
         }
     }
     return result;
 }
 static void maybe_enable_dinput_nowinkey() {
-    if (di8_iat_hooked) return;
+    AcquireSRWLockExclusive(&hook_lock);
+    if (di8_iat_hooked) {
+        ReleaseSRWLockExclusive(&hook_lock);
+        return;
+    }
     HMODULE di8 = GetModuleHandleA("dinput8.dll");
-    if (!di8) return;
-    FARPROC proc = GetProcAddress(di8, "DirectInput8Create");
-    if (!proc) return;
+    FARPROC proc = di8 ? GetProcAddress(di8, "DirectInput8Create") : nullptr;
+    if (!proc) {
+        ReleaseSRWLockExclusive(&hook_lock);
+        return;
+    }
     void* target = reinterpret_cast<void*>(proc);
     void** slot = nullptr;
     if (active_iat_hint) {
@@ -899,13 +1022,15 @@ static void maybe_enable_dinput_nowinkey() {
         slot = acv::find_iat_slot_by_proc(GetModuleHandleW(nullptr), "dinput8.dll", target);
     }
     if (!slot) {
+        ReleaseSRWLockExclusive(&hook_lock);
         log_message("DINPUT_NOWINKEY_SKIP: DirectInput8Create IAT slot not found");
         return;
     }
-    void* saved = reinterpret_cast<void*>(original_di8_create);
-    if (acv::replace_pointer_slot(slot, reinterpret_cast<void*>(&hooked_di8_create), &saved)) {
-        original_di8_create = reinterpret_cast<DI8CreateFn>(saved);
-        di8_iat_hooked = true;
+    bool ok = acv::replace_pointer_slot(slot, reinterpret_cast<void*>(&hooked_di8_create),
+                                        reinterpret_cast<void**>(&original_di8_create));
+    if (ok) di8_iat_hooked = true;
+    ReleaseSRWLockExclusive(&hook_lock);
+    if (ok) {
         char msg[128];
         snprintf(msg, sizeof msg, "DINPUT_NOWINKEY: IAT hooked slot=%p", static_cast<void*>(slot));
         log_message(msg);
@@ -914,24 +1039,46 @@ static void maybe_enable_dinput_nowinkey() {
     }
 }
 static void ensure_high_res_timer() {
-    if (fps_timer_period_set) return;
-    fps_timer_period_set = true;
+    if (InterlockedCompareExchange(&fps_timer_period_set, 1, 0) != 0) return;
     HMODULE winmm = GetModuleHandleA("winmm.dll");
     if (!winmm) winmm = LoadLibraryA("winmm.dll");
-    if (!winmm) return;
-    using TimeBeginPeriodFn = UINT (WINAPI*)(UINT);
-    auto begin_period = reinterpret_cast<TimeBeginPeriodFn>(GetProcAddress(winmm, "timeBeginPeriod"));
-    if (begin_period) begin_period(1);
-}
-static void pace_frame_to_fps(int target_fps) {
-    if (target_fps <= 0) {
-        next_frame_qpc = 0;
+    if (!winmm) {
+        InterlockedExchange(&fps_timer_period_set, 0);
         return;
     }
-    if (qpc_freq.QuadPart <= 0 && (!QueryPerformanceFrequency(&qpc_freq) || qpc_freq.QuadPart <= 0)) return;
+    using TimeBeginPeriodFn = UINT (WINAPI*)(UINT);
+    auto begin_period = reinterpret_cast<TimeBeginPeriodFn>(GetProcAddress(winmm, "timeBeginPeriod"));
+    if (!begin_period || begin_period(1) != 0) {
+        InterlockedExchange(&fps_timer_period_set, 0);
+    }
+}
+static void release_high_res_timer() {
+    if (InterlockedCompareExchange(&fps_timer_period_set, 0, 1) != 1) return;
+    HMODULE winmm = GetModuleHandleA("winmm.dll");
+    if (!winmm) return;
+    using TimeEndPeriodFn = UINT (WINAPI*)(UINT);
+    auto end_period = reinterpret_cast<TimeEndPeriodFn>(GetProcAddress(winmm, "timeEndPeriod"));
+    if (end_period) end_period(1);
+}
+static void pace_frame_to_fps(int target_fps, bool focused) {
+    if (target_fps <= 0) {
+        next_frame_qpc = 0;
+        last_paced_fps = 0;
+        return;
+    }
+    if (target_fps != last_paced_fps) {
+        next_frame_qpc = 0;
+        last_paced_fps = target_fps;
+    }
+    if (qpc_freq_ticks <= 0) {
+        LARGE_INTEGER freq{};
+        if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return;
+        qpc_freq_ticks = freq.QuadPart;
+    }
     ensure_high_res_timer();
-    LONGLONG frame_ticks = qpc_freq.QuadPart / target_fps;
-    LONGLONG sleep_margin_ticks = qpc_freq.QuadPart / 400; // ~2.5 ms before deadline
+    LONGLONG frame_ticks = qpc_freq_ticks / target_fps;
+    // Spin-wait only when foreground; background cap sleeps to avoid burning CPU while unfocused.
+    LONGLONG sleep_margin_ticks = focused ? (qpc_freq_ticks / 400) : 0;
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     if (next_frame_qpc == 0 || now.QuadPart > next_frame_qpc + frame_ticks) {
@@ -949,11 +1096,28 @@ static void pace_frame_to_fps(int target_fps) {
     }
     next_frame_qpc += frame_ticks;
 }
+static bool is_game_foreground() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return true;
+    HWND focus_win = get_focus_window();
+    if (focus_win) return acv::is_window_foreground(focus_win, fg);
+    DWORD fg_pid = 0;
+    GetWindowThreadProcessId(fg, &fg_pid);
+    return fg_pid == GetCurrentProcessId();
+}
 static VOID WINAPI hooked_sleep(DWORD ms) {
-    if (focus_sleep_fix_enabled && ms == 100) {
+    if (ms == 100 && focus_sleep_fix_enabled) {
         void* ret = __builtin_return_address(0);
-        if (ret == cached_focus_sleep_ret || acv::is_focus_loop_sleep_caller(ret)) {
-            if (!cached_focus_sleep_ret) cached_focus_sleep_ret = ret;
+        bool match = (ret == cached_focus_sleep_ret);
+        if (!match && ret != last_non_focus_sleep_ret && is_ret_in_exe_image(ret)) {
+            if (acv::is_focus_loop_sleep_caller(ret)) {
+                InterlockedCompareExchangePointer(&cached_focus_sleep_ret, ret, nullptr);
+                match = true;
+            } else {
+                InterlockedExchangePointer(&last_non_focus_sleep_ret, ret);
+            }
+        }
+        if (match) {
             if (InterlockedCompareExchange(&focus_sleep_logged, 1, 0) == 0) {
                 char msg[128];
                 snprintf(msg, sizeof msg, "BORDERLESS_FOCUS_SLEEP: replaced 100ms->0ms at ret=%p", ret);
@@ -963,10 +1127,18 @@ static VOID WINAPI hooked_sleep(DWORD ms) {
             return;
         }
     }
-    if (fps_config.enabled && ms == 5) {
+    if (ms == 5 && fps_config.enabled) {
         void* ret = __builtin_return_address(0);
-        if (ret == cached_frame_cap_ret || acv::is_frame_cap_sleep_caller(ret)) {
-            if (!cached_frame_cap_ret) cached_frame_cap_ret = ret;
+        bool match = (ret == cached_frame_cap_ret);
+        if (!match && ret != last_non_frame_cap_ret && is_ret_in_exe_image(ret)) {
+            if (acv::is_frame_cap_sleep_caller(ret)) {
+                InterlockedCompareExchangePointer(&cached_frame_cap_ret, ret, nullptr);
+                match = true;
+            } else {
+                InterlockedExchangePointer(&last_non_frame_cap_ret, ret);
+            }
+        }
+        if (match) {
             if (InterlockedCompareExchange(&frame_cap_logged, 1, 0) == 0) {
                 char msg[160];
                 snprintf(msg, sizeof msg,
@@ -974,19 +1146,25 @@ static VOID WINAPI hooked_sleep(DWORD ms) {
                          ret, fps_config.fps, fps_config.bg_fps);
                 log_message(msg);
             }
-            bool focused = acv::is_window_foreground(borderless_focus_window, GetForegroundWindow());
-            pace_frame_to_fps(acv::effective_fps_cap(fps_config, focused));
+            bool focused = is_game_foreground();
+            pace_frame_to_fps(acv::effective_fps_cap(fps_config, focused), focused);
             return;
         }
     }
     original_sleep(ms);
 }
-static void maybe_enable_sleep_iat_hook() {
-    if (sleep_iat_hooked) return;
+static bool maybe_enable_sleep_iat_hook() {
+    AcquireSRWLockExclusive(&hook_lock);
+    if (sleep_iat_hooked) {
+        ReleaseSRWLockExclusive(&hook_lock);
+        return false;
+    }
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
-    if (!k32) return;
-    FARPROC proc = GetProcAddress(k32, "Sleep");
-    if (!proc) return;
+    FARPROC proc = k32 ? GetProcAddress(k32, "Sleep") : nullptr;
+    if (!proc) {
+        ReleaseSRWLockExclusive(&hook_lock);
+        return false;
+    }
     void* target = reinterpret_cast<void*>(proc);
     void** slot = nullptr;
     if (active_iat_hint) {
@@ -996,48 +1174,76 @@ static void maybe_enable_sleep_iat_hook() {
         slot = acv::find_iat_slot_by_proc(GetModuleHandleW(nullptr), "kernel32.dll", target);
     }
     if (!slot) {
+        ReleaseSRWLockExclusive(&hook_lock);
         log_message("SLEEP_HOOK_SKIP: Sleep IAT slot not found");
-        return;
+        return false;
     }
-    void* saved = reinterpret_cast<void*>(original_sleep);
-    if (acv::replace_pointer_slot(slot, reinterpret_cast<void*>(&hooked_sleep), &saved)) {
-        original_sleep = reinterpret_cast<SleepFn>(saved);
-        sleep_iat_hooked = true;
+    bool ok = acv::replace_pointer_slot(slot, reinterpret_cast<void*>(&hooked_sleep),
+                                        reinterpret_cast<void**>(&original_sleep));
+    if (ok) sleep_iat_hooked = true;
+    ReleaseSRWLockExclusive(&hook_lock);
+    if (ok) {
         char msg[128];
         snprintf(msg, sizeof msg, "SLEEP_HOOK: IAT hooked slot=%p", static_cast<void*>(slot));
         log_message(msg);
-    } else {
-        log_message("SLEEP_HOOK_FAILED: could not patch Sleep IAT slot");
+        return true;
     }
+    log_message("SLEEP_HOOK_FAILED: could not patch Sleep IAT slot");
+    return false;
 }
 static void maybe_enable_borderless(IDirect3D9* d3d) {
     if (!d3d) return;
-    char module_path[MAX_PATH]{};
-    DWORD module_size = GetModuleFileNameA(self_module, module_path, MAX_PATH);
-    const char* path = module_size && module_size < MAX_PATH ? module_path : nullptr;
-    acv::FpsConfig cfg = acv::load_fps_config(path);
-    if (cfg.enabled) {
-        fps_config = cfg;
-        maybe_enable_sleep_iat_hook();
-        if (sleep_iat_hooked) {
-            char msg[128];
-            snprintf(msg, sizeof msg, "FPS_LIMIT: enabled (fps=%d bg_fps=%d)", cfg.fps, cfg.bg_fps);
-            log_message(msg);
+    acv::FpsConfig logged_cfg{};
+    bool need_borderless_hook = false;
+
+    AcquireSRWLockExclusive(&hook_lock);
+    if (!hooks_configured) {
+        hooks_configured = true;
+        init_exe_image_bounds();
+        LARGE_INTEGER freq{};
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) qpc_freq_ticks = freq.QuadPart;
+
+        char module_path[MAX_PATH]{};
+        DWORD module_size = GetModuleFileNameA(self_module, module_path, MAX_PATH);
+        const char* path = module_size && module_size < MAX_PATH ? module_path : nullptr;
+        fps_config = acv::load_fps_config(path);
+        borderless_enabled = acv::borderless_requested(path);
+        focus_sleep_fix_enabled = borderless_enabled;
+    }
+    need_borderless_hook = borderless_enabled;
+    logged_cfg = fps_config;
+    ReleaseSRWLockExclusive(&hook_lock);
+
+    bool need_sleep_hook = logged_cfg.enabled || need_borderless_hook;
+    if (need_borderless_hook) {
+        bool hooked = install_vtable_hook_locked(d3d, acv::d3d9_create_device_slot,
+            reinterpret_cast<void*>(&hooked_create_device),
+            reinterpret_cast<void**>(&original_create_device));
+        if (hooked) {
+            bool first_install = false;
+            AcquireSRWLockExclusive(&hook_lock);
+            if (!d3d9_create_device_hooked) {
+                d3d9_create_device_hooked = true;
+                first_install = true;
+            }
+            ReleaseSRWLockExclusive(&hook_lock);
+            if (first_install) {
+                log_message("BORDERLESS: enabled (CreateDevice/Reset vtable hook installed)");
+                maybe_enable_dinput_nowinkey();
+            }
+        } else {
+            AcquireSRWLockExclusive(&hook_lock);
+            borderless_enabled = false;
+            focus_sleep_fix_enabled = false;
+            ReleaseSRWLockExclusive(&hook_lock);
+            need_sleep_hook = logged_cfg.enabled;
+            log_message("BORDERLESS_FAILED: could not hook IDirect3D9::CreateDevice");
         }
     }
-    if (!acv::borderless_requested(path)) return;
-    borderless_enabled = true;
-    void* saved_create = reinterpret_cast<void*>(original_create_device);
-    if (acv::install_vtable_hook(d3d, acv::d3d9_create_device_slot,
-            reinterpret_cast<void*>(&hooked_create_device), &saved_create)) {
-        original_create_device = reinterpret_cast<D3D9CreateDevice>(saved_create);
-        log_message("BORDERLESS: enabled (CreateDevice/Reset vtable hook installed)");
-        maybe_enable_dinput_nowinkey();
-        focus_sleep_fix_enabled = true;
-        maybe_enable_sleep_iat_hook();
-    } else {
-        borderless_enabled = false;
-        log_message("BORDERLESS_FAILED: could not hook IDirect3D9::CreateDevice");
+    if (need_sleep_hook && maybe_enable_sleep_iat_hook() && logged_cfg.enabled) {
+        char msg[128];
+        snprintf(msg, sizeof msg, "FPS_LIMIT: enabled (fps=%d bg_fps=%d)", logged_cfg.fps, logged_cfg.bg_fps);
+        log_message(msg);
     }
 }
 extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT version) {
@@ -1077,7 +1283,18 @@ FORWARD_RESULT(BOOL,D3DPERF_QueryRepeatFrame,(),(),FALSE)
 FORWARD_VOID(D3DPERF_SetMarker,(D3DCOLOR color,LPCWSTR name),(color,name))
 FORWARD_VOID(D3DPERF_SetRegion,(D3DCOLOR color,LPCWSTR name),(color,name))
 FORWARD_VOID(D3DPERF_SetOptions,(DWORD options),(options))
-BOOL WINAPI DllMain(HINSTANCE instance,DWORD reason,void*) {
-    if (reason == DLL_PROCESS_ATTACH) { self_module = instance; DisableThreadLibraryCalls(instance); }
+BOOL WINAPI DllMain(HINSTANCE instance,DWORD reason,void* reserved) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        self_module = instance;
+        DisableThreadLibraryCalls(instance);
+    } else if (reason == DLL_PROCESS_DETACH && !reserved) {
+        release_high_res_timer();
+        AcquireSRWLockExclusive(&log_lock);
+        if (log_file != INVALID_HANDLE_VALUE) {
+            CloseHandle(log_file);
+            log_file = INVALID_HANDLE_VALUE;
+        }
+        ReleaseSRWLockExclusive(&log_lock);
+    }
     return TRUE;
 }
