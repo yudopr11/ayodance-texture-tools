@@ -55,6 +55,7 @@ static bool d3d9_create_device_hooked;
 static bool di8_iat_hooked;
 static bool sleep_iat_hooked;
 static bool focus_sleep_fix_enabled;
+static acv::BorderlessSwapMode borderless_swap_mode = acv::BorderlessSwapMode::Triple;
 static acv::FpsConfig fps_config;
 static volatile LONG fps_timer_period_set;
 static LONGLONG qpc_freq_ticks;
@@ -796,11 +797,13 @@ static double borderless_elapsed_ms(const LARGE_INTEGER& start, const LARGE_INTE
     return static_cast<double>(end.QuadPart - start.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
 }
 static void log_borderless_applied(const char* stage, HWND hwnd, const RECT& rect, bool ok,
-                                   bool changed, double elapsed_ms, const D3DPRESENT_PARAMETERS* raw_pp) {
-    char msg[320];
+                                   bool changed, double elapsed_ms, const D3DPRESENT_PARAMETERS* raw_pp,
+                                   const D3DPRESENT_PARAMETERS* effective_pp = nullptr) {
+    char msg[384];
     if (raw_pp) {
+        const D3DPRESENT_PARAMETERS* eff = effective_pp ? effective_pp : raw_pp;
         snprintf(msg, sizeof msg,
-            "BORDERLESS_%s: stage=%s hwnd=%p rect=%ld,%ld,%ldx%ld changed=%d ms=%.1f orig_win=%d bb=%ux%u swap=%u interval=0x%08lx",
+            "BORDERLESS_%s: stage=%s hwnd=%p rect=%ld,%ld,%ldx%ld changed=%d ms=%.1f orig_win=%d bb=%ux%u swap=%u->%u count=%u->%u msaa=%u interval=0x%08lx",
             ok ? "APPLIED" : "FAILED", stage, static_cast<void*>(hwnd),
             rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
             changed ? 1 : 0, elapsed_ms,
@@ -808,6 +811,10 @@ static void log_borderless_applied(const char* stage, HWND hwnd, const RECT& rec
             static_cast<unsigned int>(raw_pp->BackBufferWidth),
             static_cast<unsigned int>(raw_pp->BackBufferHeight),
             static_cast<unsigned int>(raw_pp->SwapEffect),
+            static_cast<unsigned int>(eff->SwapEffect),
+            static_cast<unsigned int>(raw_pp->BackBufferCount),
+            static_cast<unsigned int>(eff->BackBufferCount),
+            static_cast<unsigned int>(raw_pp->MultiSampleType),
             static_cast<unsigned long>(raw_pp->PresentationInterval));
     } else {
         snprintf(msg, sizeof msg,
@@ -915,13 +922,18 @@ static HRESULT WINAPI hooked_device_reset(IDirect3DDevice9* device, D3DPRESENT_P
     D3DPRESENT_PARAMETERS* effective = pp;
     if (borderless_enabled && pp) {
         modified = *pp;
-        acv::configure_borderless_pp(&modified);
+        acv::configure_borderless_pp(&modified, borderless_swap_mode);
         effective = &modified;
     }
     LARGE_INTEGER start{};
     LARGE_INTEGER end{};
     if (borderless_enabled) QueryPerformanceCounter(&start);
     HRESULT result = original_device_reset(device, effective);
+    if (borderless_enabled && FAILED(result) && pp && borderless_swap_mode != acv::BorderlessSwapMode::Default) {
+        modified = *pp;
+        acv::configure_borderless_pp(&modified, acv::BorderlessSwapMode::Default);
+        result = original_device_reset(device, &modified);
+    }
     if (borderless_enabled && SUCCEEDED(result)) {
         QueryPerformanceCounter(&end);
         HWND target = acv::resolve_target_window(effective, get_focus_window());
@@ -930,7 +942,7 @@ static HRESULT WINAPI hooked_device_reset(IDirect3DDevice9* device, D3DPRESENT_P
         RECT rect{};
         bool changed = false;
         bool ok = acv::apply_borderless_to_monitor(target, &rect, false, &changed);
-        log_borderless_applied("Reset", target, rect, ok, changed, borderless_elapsed_ms(start, end), pp);
+        log_borderless_applied("Reset", target, rect, ok, changed, borderless_elapsed_ms(start, end), pp, effective);
     }
     return result;
 }
@@ -940,7 +952,7 @@ static HRESULT WINAPI hooked_create_device(IDirect3D9* d3d, UINT adapter, D3DDEV
     D3DPRESENT_PARAMETERS* effective = pp;
     if (borderless_enabled && pp) {
         modified = *pp;
-        acv::configure_borderless_pp(&modified);
+        acv::configure_borderless_pp(&modified, borderless_swap_mode);
         effective = &modified;
         set_focus_window(focus_window);
     }
@@ -948,6 +960,11 @@ static HRESULT WINAPI hooked_create_device(IDirect3D9* d3d, UINT adapter, D3DDEV
     LARGE_INTEGER end{};
     if (borderless_enabled) QueryPerformanceCounter(&start);
     HRESULT result = original_create_device(d3d, adapter, device_type, focus_window, behavior_flags, effective, out_device);
+    if (borderless_enabled && FAILED(result) && pp && borderless_swap_mode != acv::BorderlessSwapMode::Default) {
+        modified = *pp;
+        acv::configure_borderless_pp(&modified, acv::BorderlessSwapMode::Default);
+        result = original_create_device(d3d, adapter, device_type, focus_window, behavior_flags, &modified, out_device);
+    }
     if (borderless_enabled && SUCCEEDED(result) && out_device && *out_device) {
         QueryPerformanceCounter(&end);
         if (!install_vtable_hook_locked(*out_device, acv::d3d9_device_reset_slot,
@@ -962,7 +979,7 @@ static HRESULT WINAPI hooked_create_device(IDirect3D9* d3d, UINT adapter, D3DDEV
         bool changed = false;
         bool ok = acv::apply_borderless_to_monitor(target, &rect, true, &changed);
         if (ok && IsWindowVisible(target)) SetForegroundWindow(target);
-        log_borderless_applied("CreateDevice", target, rect, ok, changed, borderless_elapsed_ms(start, end), pp);
+        log_borderless_applied("CreateDevice", target, rect, ok, changed, borderless_elapsed_ms(start, end), pp, effective);
     }
     return result;
 }
@@ -1208,6 +1225,7 @@ static void maybe_enable_borderless(IDirect3D9* d3d) {
         const char* path = module_size && module_size < MAX_PATH ? module_path : nullptr;
         fps_config = acv::load_fps_config(path);
         borderless_enabled = acv::borderless_requested(path);
+        borderless_swap_mode = acv::load_borderless_swap_mode(path);
         focus_sleep_fix_enabled = borderless_enabled;
     }
     need_borderless_hook = borderless_enabled;

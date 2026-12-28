@@ -35,9 +35,34 @@ static void test_present_params() {
     pp.hDeviceWindow = device_win;
     assert(acv::resolve_target_window(&pp, focus) == device_win);
 
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.BackBufferCount = 1;
+    pp.MultiSampleType = D3DMULTISAMPLE_NONE;
     acv::configure_borderless_pp(&pp);
     assert(pp.Windowed == TRUE);
     assert(pp.FullScreen_RefreshRateInHz == 0);
+    assert(pp.SwapEffect == D3DSWAPEFFECT_DISCARD);
+    assert(pp.BackBufferCount == 1);
+
+    acv::configure_borderless_pp(&pp, acv::BorderlessSwapMode::Triple);
+    assert(pp.SwapEffect == D3DSWAPEFFECT_DISCARD);
+    assert(pp.BackBufferCount == 2);
+
+    acv::configure_borderless_pp(&pp, acv::BorderlessSwapMode::Copy);
+    assert(pp.SwapEffect == D3DSWAPEFFECT_COPY);
+    assert(pp.BackBufferCount == 1);
+
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.BackBufferCount = 1;
+    pp.MultiSampleType = D3DMULTISAMPLE_4_SAMPLES;
+    acv::configure_borderless_pp(&pp, acv::BorderlessSwapMode::Copy);
+    assert(pp.SwapEffect == D3DSWAPEFFECT_DISCARD);
+    assert(pp.BackBufferCount == 2);
+
+    assert(acv::parse_borderless_swap_mode("copy") == acv::BorderlessSwapMode::Copy);
+    assert(acv::parse_borderless_swap_mode("triple") == acv::BorderlessSwapMode::Triple);
+    assert(acv::parse_borderless_swap_mode("default") == acv::BorderlessSwapMode::Default);
+    assert(acv::parse_borderless_swap_mode("") == acv::BorderlessSwapMode::Triple);
     assert(acv::strip_nowinkey(0x16u) == 0x06u);
     assert(acv::strip_nowinkey(0x06u) == 0x06u);
     assert(acv::strip_nowinkey(0x05u) == 0x05u);
