@@ -142,8 +142,10 @@ full compatibility; follow the bundle's stop/rollback rules on failure.
 the next launch. Verbose tracing is optional; disabling it does not disable either
 DLL or its patches. There is no supported fully-off logging switch. For optional
 [borderless fullscreen](renderer_patch/README.md#opt-in-borderless-fullscreen)
-(including Windows key support), create `borderless.enabled` beside `d3d9.dll`
-or set `ACV_BORDERLESS=1`.
+(triple-buffered `DISCARD`, Windows key support, and instant `Alt+Tab`), create
+`borderless.enabled` beside `d3d9.dll` or set `ACV_BORDERLESS=1`. For optional
+[FPS unlock/limiter and DWM/VSync](renderer_patch/README.md#opt-in-fps-unlock--limiter-fpsini),
+create `fps.ini` beside `d3d9.dll` or set `ACV_FPS_CAP`.
 
 ## More information
 

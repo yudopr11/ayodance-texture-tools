@@ -39,12 +39,15 @@ static WNDPROC volatile borderless_orig_wndproc;
 static volatile LONG borderless_wndproc_unicode;
 using D3D9CreateDevice = HRESULT (WINAPI*)(IDirect3D9*,UINT,D3DDEVTYPE,HWND,DWORD,D3DPRESENT_PARAMETERS*,IDirect3DDevice9**);
 using D3D9DeviceReset = HRESULT (WINAPI*)(IDirect3DDevice9*,D3DPRESENT_PARAMETERS*);
+using D3D9DevicePresent = HRESULT (WINAPI*)(IDirect3DDevice9*,const RECT*,const RECT*,HWND,const RGNDATA*);
+using DwmFlushFn = HRESULT (WINAPI*)();
 using DI8CreateFn = HRESULT (WINAPI*)(HINSTANCE,DWORD,REFIID,LPVOID*,LPUNKNOWN);
 using DI8CreateDeviceFn = HRESULT (WINAPI*)(void*,REFGUID,void**,LPUNKNOWN);
 using DI8SetCoopFn = HRESULT (WINAPI*)(void*,HWND,DWORD);
 using SleepFn = VOID (WINAPI*)(DWORD);
 static D3D9CreateDevice original_create_device;
 static D3D9DeviceReset original_device_reset;
+static D3D9DevicePresent original_device_present;
 static DI8CreateFn original_di8_create;
 static DI8CreateDeviceFn original_di8_create_device;
 static DI8SetCoopFn original_di8_set_coop;
@@ -55,7 +58,8 @@ static bool d3d9_create_device_hooked;
 static bool di8_iat_hooked;
 static bool sleep_iat_hooked;
 static bool focus_sleep_fix_enabled;
-static acv::BorderlessSwapMode borderless_swap_mode = acv::BorderlessSwapMode::Triple;
+static acv::BorderlessSyncMode borderless_sync_mode = acv::BorderlessSyncMode::Off;
+static DwmFlushFn dwm_flush_fn;
 static acv::FpsConfig fps_config;
 static volatile LONG fps_timer_period_set;
 static LONGLONG qpc_freq_ticks;
@@ -815,7 +819,7 @@ static void log_borderless_applied(const char* stage, HWND hwnd, const RECT& rec
             static_cast<unsigned int>(raw_pp->BackBufferCount),
             static_cast<unsigned int>(eff->BackBufferCount),
             static_cast<unsigned int>(raw_pp->MultiSampleType),
-            static_cast<unsigned long>(raw_pp->PresentationInterval));
+            static_cast<unsigned long>(eff->PresentationInterval));
     } else {
         snprintf(msg, sizeof msg,
             "BORDERLESS_%s: stage=%s hwnd=%p rect=%ld,%ld,%ldx%ld changed=%d ms=%.1f",
@@ -917,21 +921,29 @@ static void ensure_borderless_wndproc(HWND hwnd) {
                                    reinterpret_cast<void*>(prev));
     }
 }
+static HRESULT WINAPI hooked_device_present(IDirect3DDevice9* device,
+    const RECT* src_rect, const RECT* dst_rect, HWND dst_override, const RGNDATA* dirty) {
+    HRESULT hr = original_device_present(device, src_rect, dst_rect, dst_override, dirty);
+    if (SUCCEEDED(hr) && borderless_sync_mode == acv::BorderlessSyncMode::Dwm && dwm_flush_fn) {
+        dwm_flush_fn();
+    }
+    return hr;
+}
 static HRESULT WINAPI hooked_device_reset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* pp) {
     D3DPRESENT_PARAMETERS modified{};
     D3DPRESENT_PARAMETERS* effective = pp;
     if (borderless_enabled && pp) {
         modified = *pp;
-        acv::configure_borderless_pp(&modified, borderless_swap_mode);
+        acv::configure_borderless_pp(&modified, true, borderless_sync_mode);
         effective = &modified;
     }
     LARGE_INTEGER start{};
     LARGE_INTEGER end{};
     if (borderless_enabled) QueryPerformanceCounter(&start);
     HRESULT result = original_device_reset(device, effective);
-    if (borderless_enabled && FAILED(result) && pp && borderless_swap_mode != acv::BorderlessSwapMode::Default) {
+    if (borderless_enabled && FAILED(result) && pp) {
         modified = *pp;
-        acv::configure_borderless_pp(&modified, acv::BorderlessSwapMode::Default);
+        acv::configure_borderless_pp(&modified, false, acv::BorderlessSyncMode::Off);
         result = original_device_reset(device, &modified);
     }
     if (borderless_enabled && SUCCEEDED(result)) {
@@ -952,7 +964,7 @@ static HRESULT WINAPI hooked_create_device(IDirect3D9* d3d, UINT adapter, D3DDEV
     D3DPRESENT_PARAMETERS* effective = pp;
     if (borderless_enabled && pp) {
         modified = *pp;
-        acv::configure_borderless_pp(&modified, borderless_swap_mode);
+        acv::configure_borderless_pp(&modified, true, borderless_sync_mode);
         effective = &modified;
         set_focus_window(focus_window);
     }
@@ -960,9 +972,9 @@ static HRESULT WINAPI hooked_create_device(IDirect3D9* d3d, UINT adapter, D3DDEV
     LARGE_INTEGER end{};
     if (borderless_enabled) QueryPerformanceCounter(&start);
     HRESULT result = original_create_device(d3d, adapter, device_type, focus_window, behavior_flags, effective, out_device);
-    if (borderless_enabled && FAILED(result) && pp && borderless_swap_mode != acv::BorderlessSwapMode::Default) {
+    if (borderless_enabled && FAILED(result) && pp) {
         modified = *pp;
-        acv::configure_borderless_pp(&modified, acv::BorderlessSwapMode::Default);
+        acv::configure_borderless_pp(&modified, false, acv::BorderlessSyncMode::Off);
         result = original_create_device(d3d, adapter, device_type, focus_window, behavior_flags, &modified, out_device);
     }
     if (borderless_enabled && SUCCEEDED(result) && out_device && *out_device) {
@@ -971,6 +983,13 @@ static HRESULT WINAPI hooked_create_device(IDirect3D9* d3d, UINT adapter, D3DDEV
                 reinterpret_cast<void*>(&hooked_device_reset),
                 reinterpret_cast<void**>(&original_device_reset))) {
             log_message("BORDERLESS_WARN: could not hook IDirect3DDevice9::Reset");
+        }
+        if (borderless_sync_mode == acv::BorderlessSyncMode::Dwm && dwm_flush_fn) {
+            if (!install_vtable_hook_locked(*out_device, acv::d3d9_device_present_slot,
+                    reinterpret_cast<void*>(&hooked_device_present),
+                    reinterpret_cast<void**>(&original_device_present))) {
+                log_message("BORDERLESS_WARN: could not hook IDirect3DDevice9::Present for DwmFlush");
+            }
         }
         HWND target = acv::resolve_target_window(effective, focus_window);
         set_focus_window(target);
@@ -1225,12 +1244,23 @@ static void maybe_enable_borderless(IDirect3D9* d3d) {
         const char* path = module_size && module_size < MAX_PATH ? module_path : nullptr;
         fps_config = acv::load_fps_config(path);
         borderless_enabled = acv::borderless_requested(path);
-        borderless_swap_mode = acv::load_borderless_swap_mode(path);
+        borderless_sync_mode = acv::load_borderless_sync_mode(path);
         focus_sleep_fix_enabled = borderless_enabled;
     }
     need_borderless_hook = borderless_enabled;
     logged_cfg = fps_config;
+    acv::BorderlessSyncMode sync_mode = borderless_sync_mode;
     ReleaseSRWLockExclusive(&hook_lock);
+
+    if (need_borderless_hook && sync_mode == acv::BorderlessSyncMode::Dwm && !dwm_flush_fn) {
+        HMODULE dwmapi = GetModuleHandleA("dwmapi.dll");
+        if (!dwmapi) dwmapi = LoadLibraryA("dwmapi.dll");
+        if (dwmapi) {
+            auto fn = reinterpret_cast<DwmFlushFn>(GetProcAddress(dwmapi, "DwmFlush"));
+            InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(&dwm_flush_fn),
+                                              reinterpret_cast<void*>(fn), nullptr);
+        }
+    }
 
     bool need_sleep_hook = logged_cfg.enabled || need_borderless_hook;
     if (need_borderless_hook) {
@@ -1259,6 +1289,7 @@ static void maybe_enable_borderless(IDirect3D9* d3d) {
         }
     }
     if (need_sleep_hook && maybe_enable_sleep_iat_hook() && logged_cfg.enabled) {
+        ensure_high_res_timer();
         char msg[128];
         snprintf(msg, sizeof msg, "FPS_LIMIT: enabled (fps=%d bg_fps=%d)", logged_cfg.fps, logged_cfg.bg_fps);
         log_message(msg);

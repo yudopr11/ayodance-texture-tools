@@ -197,7 +197,7 @@ Recommended `Config.ini`: `WINMODE=1` with your monitor's native `WIDTH` and `HE
 
 When enabled in the scoped bundle:
 
-- Hooks `IDirect3D9::CreateDevice` and `IDirect3DDevice9::Reset` (vtable slot `16`), forces `Windowed = TRUE` / `FullScreen_RefreshRateInHz = 0`, defaults to triple-buffered `D3DSWAPEFFECT_DISCARD` (`BackBufferCount = 2`, configurable via `[borderless] swap=triple|copy|default` in `fps.ini` or `ACV_BORDERLESS_SWAP`, with automatic fallback on failure), strips frame/caption styles, sets `WS_POPUP`, and resizes the window to its monitor rect. Subclasses the window (`WM_WINDOWPOSCHANGING` / `WM_STYLECHANGING`) so post-`CreateDevice` moves stay clamped to the monitor rect. On `Reset`, skips redundant `SetWindowPos` / `SWP_FRAMECHANGED` calls when style and rect already match and uses `SWP_NOZORDER | SWP_NOACTIVATE`.
+- Hooks `IDirect3D9::CreateDevice` and `IDirect3DDevice9::Reset` (vtable slot `16`), forces `Windowed = TRUE` / `FullScreen_RefreshRateInHz = 0`, uses triple-buffered `D3DSWAPEFFECT_DISCARD` (`BackBufferCount = 2` so driver AA stays active, with automatic fallback on failure) and optional `[borderless] sync=off|dwm|vsync` (`ACV_BORDERLESS_SYNC`), strips frame/caption styles, sets `WS_POPUP`, and resizes the window to its monitor rect. Subclasses the window (`WM_WINDOWPOSCHANGING` / `WM_STYLECHANGING`) so post-`CreateDevice` moves stay clamped to the monitor rect. On `Reset`, skips redundant `SetWindowPos` / `SWP_FRAMECHANGED` calls when style and rect already match and uses `SWP_NOZORDER | SWP_NOACTIVATE`.
 - Hooks the client's `.rdata` `DirectInput8Create` IAT slot near `layout->slot_addr` (layout-independent, falling back to the PE import directory) and clears `DISCL_NOWINKEY` (`0x16 -> 0x06`) in `IDirectInputDevice8::SetCooperativeLevel`, restoring the Windows key while keeping the real system `dinput8.dll`.
 - Hooks the client's `kernel32!Sleep` IAT slot to replace `Sleep(100)` with `Sleep(0)` at the unique unfocused `PeekMessageA` loop signature (`cmp [g_app_active],0; jne; push 100; call edi; cmp [g_app_active],0`), eliminating the ~1 s window-switch / `Alt+Tab` / `Win`-key stall.
 
@@ -227,14 +227,14 @@ fps=0
 bg_fps=60
 
 [borderless]
-; Optional swapchain mode when borderless is enabled:
-;   triple  (default) - keeps D3DSWAPEFFECT_DISCARD with BackBufferCount=2 (preserves driver AA)
-;   copy              - uses D3DSWAPEFFECT_COPY (BackBufferCount=1) when non-MSAA
-;   default           - leaves the game's SwapEffect and BackBufferCount unchanged
-swap=triple
+; Optional display vblank sync when borderless is enabled:
+;   off   (default) - keep game's PresentationInterval (IMMEDIATE)
+;   dwm             - call DwmFlush() after Present() to lock 1:1 to DWM vblank
+;   vsync           - force D3DPRESENT_INTERVAL_ONE
+sync=off
 ```
 
-When enabled, the shared `kernel32!Sleep` IAT hook matches the unique `movss [g_fps]; comiss [40.0f]; jbe +4; push 5; call esi` signature (`0x006b1e21` in v6335) and replaces `Sleep(5)` with either immediate return (`0`) or a `QueryPerformanceCounter` + `timeBeginPeriod(1)` limiter. Remove `fps.ini` and clear `ACV_FPS_CAP` to restore the default 200 FPS cap. *(Test higher-than-200 FPS in an active song to verify rhythm timing.)*
+When enabled, the shared `kernel32!Sleep` IAT hook matches the unique `movss [g_fps]; comiss [40.0f]; jbe +4; push 5; call esi` signature (`0x006b1e21` in v6335), enables 1 ms timer resolution (`timeBeginPeriod(1)`) at startup so the client's `GetSystemTimeAsFileTime` frame timer never falls back to 15.6 ms steps, and replaces `Sleep(5)` with either immediate return (`0`) or a `QueryPerformanceCounter` limiter (`bg_fps` works with or without borderless enabled and sleeps without busy-spinning while unfocused). Remove `fps.ini` and clear `ACV_FPS_CAP` to restore the default 200 FPS cap. *(Test higher-than-200 FPS in an active song to verify rhythm timing.)*
 
 ## Minimal logging (default)
 
