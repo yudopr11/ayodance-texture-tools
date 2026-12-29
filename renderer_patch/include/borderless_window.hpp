@@ -11,6 +11,7 @@ namespace acv {
 // (after IUnknown[0..2] and 13 interface methods).
 inline constexpr size_t d3d9_create_device_slot = 16;
 inline constexpr size_t d3d9_device_reset_slot = 16;
+inline constexpr size_t d3d9_device_present_slot = 17;
 
 // IDirectInput8::CreateDevice is vtable slot 3 (offset 0x0C);
 // IDirectInputDevice8::SetCooperativeLevel is vtable slot 13 (offset 0x34).
@@ -117,10 +118,48 @@ inline HWND resolve_target_window(const D3DPRESENT_PARAMETERS* pp, HWND focus_wi
     return focus_window;
 }
 
-inline void configure_borderless_pp(D3DPRESENT_PARAMETERS* pp) {
+enum class BorderlessSyncMode : int {
+    Off = 0,   // Keep game's PresentationInterval (IMMEDIATE)
+    Dwm = 1,   // Keep IMMEDIATE + call DwmFlush() after Present() to phase-lock to DWM vblank
+    Vsync = 2, // Force D3DPRESENT_INTERVAL_ONE
+};
+
+inline void configure_borderless_pp(D3DPRESENT_PARAMETERS* pp,
+                                    bool triple_buffer = true,
+                                    BorderlessSyncMode sync_mode = BorderlessSyncMode::Off) {
     if (!pp) return;
     pp->Windowed = TRUE;
     pp->FullScreen_RefreshRateInHz = 0;
+    if (triple_buffer && pp->SwapEffect == D3DSWAPEFFECT_DISCARD && pp->BackBufferCount < 2) {
+        pp->BackBufferCount = 2;
+    }
+    if (sync_mode == BorderlessSyncMode::Vsync) {
+        pp->PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+    }
+}
+
+inline BorderlessSyncMode parse_borderless_sync_mode(const char* value) {
+    if (!value || !*value) return BorderlessSyncMode::Off;
+    if (_stricmp(value, "dwm") == 0 || strcmp(value, "1") == 0) return BorderlessSyncMode::Dwm;
+    if (_stricmp(value, "vsync") == 0 || strcmp(value, "2") == 0) return BorderlessSyncMode::Vsync;
+    return BorderlessSyncMode::Off;
+}
+
+inline BorderlessSyncMode load_borderless_sync_mode(const char* module_path) {
+    char env[16]{};
+    DWORD n = GetEnvironmentVariableA("ACV_BORDERLESS_SYNC", env, sizeof env);
+    if (n > 0 && n < sizeof env) return parse_borderless_sync_mode(env);
+    char ini[MAX_PATH];
+    if (!module_path || strlen(module_path) >= sizeof ini) return BorderlessSyncMode::Off;
+    strcpy(ini, module_path);
+    char* slash = strrchr(ini, '\\');
+    if (!slash || size_t(slash - ini) + sizeof("\\fps.ini") > sizeof ini) return BorderlessSyncMode::Off;
+    strcpy(slash, "\\fps.ini");
+    DWORD attrs = GetFileAttributesA(ini);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return BorderlessSyncMode::Off;
+    char buf[16]{};
+    GetPrivateProfileStringA("borderless", "sync", "", buf, sizeof buf, ini);
+    return parse_borderless_sync_mode(buf);
 }
 
 inline bool apply_borderless_window(HWND hwnd, const RECT& rect, bool allow_zorder = true, bool* out_changed = nullptr) {

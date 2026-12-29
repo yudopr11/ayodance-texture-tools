@@ -35,9 +35,26 @@ static void test_present_params() {
     pp.hDeviceWindow = device_win;
     assert(acv::resolve_target_window(&pp, focus) == device_win);
 
-    acv::configure_borderless_pp(&pp);
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.BackBufferCount = 1;
+    pp.MultiSampleType = D3DMULTISAMPLE_NONE;
+    acv::configure_borderless_pp(&pp, false);
     assert(pp.Windowed == TRUE);
     assert(pp.FullScreen_RefreshRateInHz == 0);
+    assert(pp.SwapEffect == D3DSWAPEFFECT_DISCARD);
+    assert(pp.BackBufferCount == 1);
+
+    acv::configure_borderless_pp(&pp, true);
+    assert(pp.SwapEffect == D3DSWAPEFFECT_DISCARD);
+    assert(pp.BackBufferCount == 2);
+
+    assert(acv::parse_borderless_sync_mode("dwm") == acv::BorderlessSyncMode::Dwm);
+    assert(acv::parse_borderless_sync_mode("vsync") == acv::BorderlessSyncMode::Vsync);
+    assert(acv::parse_borderless_sync_mode("off") == acv::BorderlessSyncMode::Off);
+    assert(acv::parse_borderless_sync_mode("") == acv::BorderlessSyncMode::Off);
+    pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+    acv::configure_borderless_pp(&pp, true, acv::BorderlessSyncMode::Vsync);
+    assert(pp.PresentationInterval == D3DPRESENT_INTERVAL_ONE);
     assert(acv::strip_nowinkey(0x16u) == 0x06u);
     assert(acv::strip_nowinkey(0x06u) == 0x06u);
     assert(acv::strip_nowinkey(0x05u) == 0x05u);
